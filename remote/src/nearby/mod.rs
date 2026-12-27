@@ -959,10 +959,13 @@ fn ended_with_the_helper(receipts: &Path, inbox: &Path, told: &dyn Told) -> (Vec
             continue;
         };
         let (receipt, whole) = SoFar::read(&read);
-        // (Part of it lost, in a power cut under a version that did not see it onto the disk: what else came is not known,
-        // and stays in the inbox while this is there, see `Receipt::BROKEN`.)
+        // (Part of it may be lost, in a power cut under a version that did not see it onto the disk: what else came is not
+        // known, and stays in the inbox while this is there, see `Receipt::BROKEN`. This one is there till that is.)
         if !whole {
-            let _ = std::fs::write(receipts.join(format!("{}-lost.{}", path.file_stem().unwrap_or_default().to_string_lossy(), Receipt::BROKEN)), &read);
+            if private::write(&receipts.join(format!("{}-lost.{}", path.file_stem().unwrap_or_default().to_string_lossy(), Receipt::BROKEN)), &read).is_err() {
+                unread = true;
+                continue;
+            }
             crate::journal::note(format!("nearby: what was written down of a sending is broken, what came of it stays in the inbox ({})", path.display()));
         }
         if let Some(mut receipt) = receipt {
@@ -1813,7 +1816,8 @@ impl Receipt {
 }
 
 /// What came whole of a sending not over, written down as it comes (`<session>.coming`, beside the receipts, which are
-/// Glance's to take in): its receipt with no files, then each file on a line of its own, added after those before it.
+/// Glance's to take in): a line that says it is seen onto the disk (`SEEN_ONTO_DISK`), its receipt with no files, then each
+/// file on a line of its own, added after those before it once it is on the disk.
 /// Its receipt takes its place as the sending ends, or, where the helper ended first, as one starts again.
 struct SoFar {
     path: PathBuf,
@@ -1822,46 +1826,37 @@ struct SoFar {
 
 impl SoFar {
     const KIND: &'static str = "coming";
+    /// The first line of one each line of which is on the disk before what it says is answered. (Versions before this one's
+    /// left it empty and pass over it: of one of theirs a power cut may have taken any part, and nothing shows that.)
+    const SEEN_ONTO_DISK: &'static [u8] = b"seen onto the disk";
 
     fn begin(receipts: &Path, session: &str, from: &Sender) -> std::io::Result<SoFar> {
         std::fs::create_dir_all(receipts)?;
         let path = receipts.join(format!("{session}.{}", SoFar::KIND));
-        let out = std::fs::File::create_new(&path)?;
-        let mut begun = SoFar { path, out };
         let receipt = Receipt { session: session.into(), from: from.clone(), files: Vec::new(), words: Vec::new(), at: seconds(), fetched: None };
-        match begun.line(&receipt) {
-            Ok(()) => Ok(begun),
-            Err(error) => {
-                begun.over();
-                Err(error)
-            }
-        }
+        private::write(&path, &[SoFar::SEEN_ONTO_DISK, &line(&receipt)].concat())?;
+        let out = std::fs::OpenOptions::new().append(true).open(&path).inspect_err(|_| _ = std::fs::remove_file(&path))?;
+        Ok(SoFar { path, out })
     }
 
+    /// On the disk with it.
     fn add(&mut self, came: &Came) -> std::io::Result<()> {
-        self.line(came)
-    }
-
-    /// `written` on a line of its own, begun before it: one that was cut off spoils none but itself. On the disk with it.
-    fn line(&mut self, written: &impl Serialize) -> std::io::Result<()> {
-        let mut line = vec![b'\n'];
-        serde_json::to_writer(&mut line, written).expect("a receipt is written");
-        self.out.write_all(&line)?;
+        self.out.write_all(&line(came))?;
         self.out.sync_all()
     }
 
     /// The receipt of what `read` was written down of, none where it does not say whose, and whether all that was ever
-    /// answered as received is in it. The last line cut short was not: each is on the disk before its file is answered.
+    /// answered as received is shown to be in it: it is seen onto the disk, and broken nowhere but in its last line, whose
+    /// file was not answered then.
     fn read(read: &[u8]) -> (Option<Receipt>, bool) {
-        let mut lines = read.split(|byte| *byte == b'\n').skip(1).peekable();
-        let cut = |line: &[u8], last: bool| last && !line.contains(&0);
-        let Some(first) = lines.next() else { return (None, read.is_empty()) };
-        let Ok(mut receipt) = serde_json::from_slice::<Receipt>(first) else { return (None, cut(first, lines.peek().is_none())) };
-        let mut whole = true;
+        let mut lines = read.split(|byte| *byte == b'\n');
+        let mut whole = lines.next() == Some(SoFar::SEEN_ONTO_DISK);
+        let mut lines = lines.peekable();
+        let Some(mut receipt) = lines.next().and_then(|first| serde_json::from_slice::<Receipt>(first).ok()) else { return (None, false) };
         while let Some(line) = lines.next() {
             match serde_json::from_slice(line) {
                 Ok(came) => receipt.files.push(came),
-                Err(_) => whole &= cut(line, lines.peek().is_none()),
+                Err(_) => whole &= lines.peek().is_none(),
             }
         }
         (Some(receipt), whole)
@@ -1871,6 +1866,13 @@ impl SoFar {
         drop(self.out);
         let _ = std::fs::remove_file(&self.path);
     }
+}
+
+/// `written` on a line of its own, begun before it: one that was cut off spoils none but itself.
+fn line(written: &impl Serialize) -> Vec<u8> {
+    let mut line = vec![b'\n'];
+    serde_json::to_writer(&mut line, written).expect("a receipt is written");
+    line
 }
 
 /// The bytes free to the user on the drive of `folder` (its nearest folder that is there).

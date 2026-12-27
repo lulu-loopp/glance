@@ -99,6 +99,51 @@ pub struct Folder {
     pub apart: &'static str,
 }
 
+/// How much of a note's name is in that of a file of Glance's own beside it, at most (UTF-16 units: see `Folder::hidden_of`).
+const NAME_MOST: usize = 210;
+
+/// A file of Glance's own a save left in the folder (see `Folder::hidden_of`): its name, the note's as it is there, the
+/// number of the save (none: of a version before 0.5.13), what it is for, and when it was last written.
+struct Left {
+    file: String,
+    name: String,
+    own: Option<String>,
+    what: String,
+    at: Option<std::time::SystemTime>,
+}
+
+impl Left {
+    fn of(file: &str, entry: &std::fs::DirEntry) -> Option<Left> {
+        let (name, what) = file.strip_prefix('.')?.rsplit_once(".glance-")?;
+        // (Those before gave the second of one name a number after it.)
+        let what = what.split_once('.').map_or(what, |(what, _)| what);
+        if !matches!(what, "was" | "writing" | "taken" | "apart") {
+            return None;
+        }
+        let numbered = name.rsplit_once('.').filter(|(_, own)| own.len() == 16 && own.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let (name, own) = numbered.map_or((name, None), |(name, own)| (name, Some(own.to_string())));
+        let left = Left { file: file.into(), name: name.into(), own, what: what.into(), at: entry.metadata().and_then(|meta| meta.modified()).ok() };
+        // (Of a note or a calendar, or a name cut: not what the notes are kept with, see `KEPT`.)
+        (left.whole() || name.encode_utf16().count() + 1 >= NAME_MOST).then_some(left)
+    }
+
+    /// Whether its name is all of the note's (a long one is cut, see `Folder::hidden_of`).
+    fn whole(&self) -> bool {
+        Path::new(&self.name).extension().is_some_and(|extension| ["md", "ics"].iter().any(|known| extension.eq_ignore_ascii_case(known)))
+    }
+
+    /// The note's name: of one cut, what is left of it.
+    fn note(&self) -> String {
+        if self.whole() { self.name.clone() } else { format!("{}.md", self.name) }
+    }
+
+    /// Whether the note is among the files `seen` (of one cut, any whose name begins so).
+    fn has_place(&self, seen: &[String]) -> bool {
+        let name = self.name.to_lowercase();
+        seen.iter().map(|seen| seen.to_lowercase()).any(|seen| if self.whole() { seen == name } else { seen.starts_with(&name) })
+    }
+}
+
 impl Folder {
     /// The notes in it, the last written first.
     #[cfg(test)]
@@ -142,24 +187,77 @@ impl Folder {
         Ok((decoded(&bytes).0, Stamp::of(&bytes, written)))
     }
 
-    /// The notes a save was cut short in (a power cut, between its two moves: see `put_over`) put back in their places as they
-    /// were before it: each is there under the name it was moved aside to, its own has no file, and what was being written in
-    /// its place is beside it still. (Without that the save was done, and only what it took the place of could not be taken
-    /// away then: a note deleted since stays so.)
-    pub fn put_back_cut_short(&self) {
-        let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&self.path).into_iter().flatten().flatten().collect();
-        let names: Vec<String> = entries.iter().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
-        for (entry, aside) in entries.iter().zip(&names) {
-            let Some((name, own)) = aside.strip_prefix('.').and_then(|aside| aside.strip_suffix(".glance-was")).and_then(|aside| aside.rsplit_once('.')) else { continue };
-            // (A name cut to fit is not the note's: see `hidden`.)
-            let whole = own.len() == 16 && own.bytes().all(|byte| byte.is_ascii_hexdigit()) && std::path::Path::new(name).extension().is_some();
-            // (Of the same save: another's left there says nothing of this one.)
-            let writing = format!(".{name}.{own}.glance-writing");
-            if whole && names.contains(&writing) && matches!(self.path.join(name).try_exists(), Ok(false)) {
-                let done = crate::os::move_new(&entry.path(), &self.path.join(name));
-                crate::journal::note(format!("notes: a save of {name} was cut short; it is as it was before it ({done:?})"));
+    /// What saves cut short (by a power cut, or Glance ended) left hidden in the folder, put where it is seen. A note whose
+    /// file was moved aside for one, its place empty, is there again as it was. Then what was being written, or put apart:
+    /// let go of where a file there has the same words, else it is the note where there is none, or a conflict's copy
+    /// beside it. (What a save that was done left of the words before it says nothing: a note deleted since stays so.)
+    /// Whether all of it could be, else it is to be tried again, and the conflicts' copies made.
+    pub fn put_back_cut_short(&self) -> (bool, Vec<String>) {
+        let entries = match std::fs::read_dir(&self.path) {
+            Ok(entries) => entries,
+            Err(error) => return (error.kind() == std::io::ErrorKind::NotFound, Vec::new()),
+        };
+        let (mut left, mut seen): (Vec<Left>, Vec<String>) = (Vec::new(), Vec::new());
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match Left::of(&name, &entry) {
+                Some(one) => left.push(one),
+                None if !name.starts_with('.') => seen.push(name),
+                None => {}
             }
         }
+        let (mut all, mut copies) = (true, Vec::new());
+        // (The last kept first: of a version that left several, that is the note as it was.)
+        left.sort_by_key(|one| std::cmp::Reverse(one.at));
+        for was in left.iter().filter(|one| one.what == "was") {
+            // (Of the same save, as its number says. Versions before 0.5.13 gave none, and wrote each save by one name.)
+            let cut = left.iter().any(|one| one.name == was.name && (one.what == "taken" || (one.what == "writing" && one.own == was.own)));
+            if cut && !was.has_place(&seen) {
+                let name = was.note();
+                match crate::os::move_new(&self.path.join(&was.file), &self.path.join(&name)) {
+                    Ok(()) => {
+                        crate::journal::note(format!("notes: a save of {name} was cut short; it is as it was before it"));
+                        seen.push(name);
+                    }
+                    Err(error) => {
+                        crate::journal::note(format!("notes: a save of {name} was cut short, and it cannot be put back now ({error})"));
+                        all = false;
+                    }
+                }
+            }
+        }
+        for one in left.iter().filter(|one| one.what != "was") {
+            // (Its note is to be put back first: what this is of is told by it.)
+            if !one.has_place(&seen) && left.iter().any(|was| was.what == "was" && was.name == one.name && (one.what == "taken" || was.own == one.own)) {
+                continue;
+            }
+            let file = self.path.join(&one.file);
+            let words = match std::fs::read(&file) {
+                Ok(words) => words,
+                Err(error) => {
+                    all &= error.kind() == std::io::ErrorKind::NotFound;
+                    continue;
+                }
+            };
+            // (Never on the disk whole, by a version that did not see to it: no words of anyone's.)
+            if words.is_empty() || words.contains(&0) {
+                continue;
+            }
+            if seen.iter().any(|name| std::fs::read(self.path.join(name)).is_ok_and(|there| there == words)) {
+                let _ = std::fs::remove_file(&file);
+                continue;
+            }
+            let name = one.note();
+            let put = if one.has_place(&seen) { self.put_new_named(&self.apart_name(&name), &file).inspect(|copy| copies.push(copy.clone())) } else { self.put_new_named(&name, &file) };
+            match put {
+                Ok(name) => {
+                    crate::journal::note(format!("notes: what a save cut short was writing is there as {name}"));
+                    seen.push(name);
+                }
+                Err(error) => all &= error.kind() == std::io::ErrorKind::NotFound,
+            }
+        }
+        (all, copies)
     }
 
     /// The note `name`'s file as it is now, if it is there.
@@ -341,7 +439,7 @@ impl Folder {
     /// The same, of the save `own`: what is written and what it takes the place of are known by it to be of one save.
     fn hidden_of(&self, name: &str, what: &str, own: u64) -> PathBuf {
         // (Of a long name its beginning, that the whole is no longer than a name may be.)
-        let mut room = 210;
+        let mut room = NAME_MOST as i32;
         let name: String = name.chars().take_while(|c| { room -= c.len_utf16() as i32; room >= 0 }).collect();
         self.path.join(format!(".{name}.{own:016x}.glance-{what}"))
     }
@@ -697,9 +795,16 @@ mod tests {
         folder.write("b.md", "b", None).unwrap();
         std::fs::write(folder.hidden("b.md", "was"), "before").unwrap();
         assert_eq!(folder.notes().len(), 1);
+        assert_eq!(folder.put_back_cut_short(), (true, vec!["待办（冲突副本）.md".to_string()]));
+        // (What was being written is there to be seen: beside the note put back, and as the note where there is none.)
+        assert_eq!((folder.read("待办（冲突副本）.md").unwrap().0.as_str(), folder.read("gone.md").unwrap().0.as_str()), ("- [ ] one, and more", "of another save"));
+        assert_eq!(folder.put_back_cut_short(), (true, Vec::new()));
+        for name in ["待办（冲突副本）.md", "gone.md"] {
+            std::fs::remove_file(folder.path.join(name)).unwrap();
+        }
         folder.put_back_cut_short();
         let notes = folder.notes();
-        assert_eq!(notes.len(), 2);
+        assert_eq!(notes.len(), 2, "deleted since, it stays so");
         assert_eq!((folder.read("待办.md").unwrap().0.as_str(), folder.read("b.md").unwrap().0.as_str()), ("- [ ] one", "b"));
 
         let held = std::fs::File::options().read(true).share_mode(0).open(folder.path.join("待办.md")).unwrap();
@@ -710,6 +815,53 @@ mod tests {
         drop(held);
         assert!(matches!(folder.write("待办.md", "- [ ] two", Some(stamp)).unwrap(), Written::Done(_)));
         assert!(!folder.all(&notes).1 && folder.notes().len() == 2);
+        let _ = std::fs::remove_dir_all(&folder.path);
+    }
+
+    /// Saves cut short by 0.5.12 and before (their files with no number), with a name too long to be told whole, before the
+    /// note's file was moved, and one whose files are held: nothing written is left where it is not seen.
+    #[test]
+    fn what_a_save_cut_short_was_writing_is_seen() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = folder("cut-before");
+        let _ = std::fs::remove_dir_all(&folder.path);
+        std::fs::create_dir_all(&folder.path).unwrap();
+        let put = |name: &str, words: &str| std::fs::write(folder.path.join(name), words).unwrap();
+        let read = |name: &str| std::fs::read_to_string(folder.path.join(name)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        // Between the two moves, by 0.5.12, one its earlier save had left there too.
+        put(".a.md.glance-was", "older");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        put(".a.md.glance-was.2", "before");
+        put(".a.md.glance-writing", "after");
+        // Before the first of them: the note in its place still.
+        put("b.md", "b");
+        put(&folder.hidden_of("b.md", "writing", 3).file_name().unwrap().to_string_lossy(), "b, and more");
+        // Written already, what was written left.
+        put("c.md", "c");
+        put(".c.md.glance-writing", "c");
+        // Never on the disk.
+        put(".d.md.glance-writing", "\0\0\0");
+        // A new note.
+        put(".e.md.glance-writing", "new");
+        // A name cut to fit, its number told all the same.
+        let long = format!("{}.md", "长".repeat(230));
+        for (what, words) in [("was", "long"), ("writing", "long, and more")] {
+            put(&folder.hidden_of(&long, what, 9).file_name().unwrap().to_string_lossy(), words);
+        }
+        // Held, it is to be tried again.
+        put(".f.md.glance-was", "f");
+        put(".f.md.glance-writing", "f, and more");
+        let held = std::fs::File::options().read(true).share_mode(0).open(folder.path.join(".f.md.glance-was")).unwrap();
+        let (all, _) = folder.put_back_cut_short();
+        assert!(!all && !folder.path.join("f.md").exists() && folder.path.join(".f.md.glance-writing").exists());
+        drop(held);
+        assert_eq!(folder.put_back_cut_short(), (true, vec!["f（冲突副本）.md".to_string()]));
+        for (name, words) in [("a.md", "before"), ("a（冲突副本）.md", "after"), ("b.md", "b"), ("b（冲突副本）.md", "b, and more"), ("c.md", "c"), ("e.md", "new"), ("f.md", "f"), ("f（冲突副本）.md", "f, and more")] {
+            assert_eq!(read(name), words, "{name}");
+        }
+        assert!(!folder.path.join("c（冲突副本）.md").exists() && !folder.path.join("d.md").exists() && !folder.path.join(".c.md.glance-writing").exists());
+        let cut = "长".repeat(210);
+        assert_eq!((read(&format!("{cut}.md")).as_str(), read(&format!("{cut}（冲突副本）.md")).as_str()), ("long", "long, and more"));
         let _ = std::fs::remove_dir_all(&folder.path);
     }
 

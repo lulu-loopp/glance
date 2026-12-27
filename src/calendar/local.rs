@@ -34,6 +34,10 @@ pub struct Local {
     /// Its file is there and could not be read yet: what is in it is not known, and nothing is written.
     unread: bool,
     pub problem: Option<Problem>,
+    /// Whether what a save cut short left beside its place was put back (see `Folder::put_back_cut_short`).
+    put_back: bool,
+    /// The conflict's copy made of what that save was writing.
+    pub apart: Option<String>,
 }
 
 /// An empty calendar, as Glance writes one.
@@ -53,9 +57,7 @@ pub fn property(name: &str, value: &str) -> Property {
 impl Local {
     /// The calendar in `folder` (its file read, if there).
     pub fn open(folder: Folder) -> Local {
-        let mut local = Local { folder, calendar: empty(), rest: Vec::new(), stamp: None, unread: false, problem: None };
-        // (A save of it cut short, by a power cut, left it beside its place.)
-        local.folder.put_back_cut_short();
+        let mut local = Local { folder, calendar: empty(), rest: Vec::new(), stamp: None, unread: false, problem: None, put_back: false, apart: None };
         local.read();
         local
     }
@@ -91,9 +93,16 @@ impl Local {
     fn read(&mut self) {
         self.problem = None;
         self.unread = false;
+        // (A save of it cut short, by a power cut, left it beside its place.)
+        if !self.put_back {
+            let (all, copies) = self.folder.put_back_cut_short();
+            self.put_back = all;
+            self.apart = copies.last().cloned().or(self.apart.take());
+        }
         let (text, stamp) = match self.folder.read(FILE) {
             Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            // (Beside its place still, it is not one there never was.)
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound && self.put_back => {
                 self.calendar = empty();
                 self.rest.clear();
                 self.stamp = None;

@@ -313,6 +313,9 @@ struct Own {
     back: Vec<String>,
     /// Those kept there are not read yet (none is written over them till they are).
     back_unread: bool,
+    /// Whether that file holds some still that are written: nothing more is written in the calendar's till it is let go of, by
+    /// which one taken away from the calendar since is known not to be put back.
+    back_over: bool,
 }
 
 /// Where the events put back are kept meanwhile.
@@ -333,7 +336,7 @@ fn read_back(own: &mut Own) -> bool {
         own.back.splice(0..0, left);
         own.back_unread = false;
         if own.back != kept {
-            keep_back(own);
+            own.back_over = !keep_back(own);
         }
     }
     true
@@ -367,14 +370,13 @@ fn uid_in(text: &str) -> Option<String> {
 fn again(text: &str) -> Edit {
     let events: Vec<Component> = crate::calendar::ics::read(text.as_bytes()).into_iter().flatten().filter(|c| c.name == "VEVENT").collect();
     Arc::new(move |calendar: &mut Component| {
-        if let Some(uid) = events.first().and_then(|event| event.text("UID")) {
-            local::remove(calendar, &uid);
+        if events.first().and_then(|event| event.text("UID")).is_some_and(|uid| of_uid(calendar, &uid).is_empty()) {
             calendar.components.extend(events.iter().cloned());
         }
     })
 }
 
-static OWN: Mutex<Own> = Mutex::new(Own { local: None, shown: Component { name: String::new(), properties: Vec::new(), components: Vec::new() }, waiting: Vec::new(), apart: None, back: Vec::new(), back_unread: true });
+static OWN: Mutex<Own> = Mutex::new(Own { local: None, shown: Component { name: String::new(), properties: Vec::new(), components: Vec::new() }, waiting: Vec::new(), apart: None, back: Vec::new(), back_unread: true, back_over: false });
 static WRITE: Condvar = Condvar::new();
 
 fn local_name() -> &'static str {
@@ -723,19 +725,40 @@ pub(super) fn put_back(key: &str, events: Vec<Component>) -> bool {
     }
     let text = crate::calendar::ics::written(&events);
     let edit = again(&text);
-    if key != LOCAL && super::account::change(key, |calendar| edit(calendar)) {
-        return true;
+    if key != LOCAL {
+        if let Some(kept) = super::account::put_back(key, |calendar| edit(calendar)) {
+            return kept;
+        }
     }
     let mut own = OWN.lock().unwrap();
+    if !read_back(&mut own) {
+        return false;
+    }
     if !own.back.contains(&text) {
         own.back.push(text);
+        if !keep_back(&own) {
+            own.back.pop();
+            return false;
+        }
     }
-    let kept = read_back(&mut own) && keep_back(&own);
     edit(&mut own.shown);
     own.waiting.push(edit);
     publish_own(&own);
     WRITE.notify_one();
-    kept
+    true
+}
+
+/// The event `events` just taken out of the calendar `key` to be moved, and not moved, there again (nothing became of it
+/// since): kept as `put_back` keeps it, or, where that cannot be now, as any change made there is, shown and written once it
+/// can be.
+pub(super) fn not_moved(key: &str, events: Vec<Component>) {
+    if put_back(key, events.clone()) {
+        return;
+    }
+    let edit = again(&crate::calendar::ics::written(&events));
+    if key == LOCAL || !super::account::change(key, |calendar| edit(calendar)) {
+        change_local(edit);
+    }
 }
 
 /// The events of `record` (its series first, then its times) as they are made anew by `uid`: a time Google gave as
@@ -829,6 +852,7 @@ pub fn start(told: impl Fn() + Send + 'static) {
         let mut own = OWN.lock().unwrap();
         let local = Local::open(Folder { path: crate::settings::config_dir(), apart: crate::update::language().pick("（冲突副本）", " (conflicted copy)") });
         own.shown = local.calendar().clone();
+        own.apart = local.apart.clone();
         own.local = Some(local);
         // (Read again below, where it cannot be now.)
         read_back(&mut own);
@@ -841,62 +865,75 @@ pub fn start(told: impl Fn() + Send + 'static) {
     let mut unwritten = false;
     let _ = std::thread::Builder::new().name("glance: calendar".into()).spawn(move || loop {
         // (Not written the last time, it is tried again in a while.)
-        let mut own = match unwritten {
+        let own = match unwritten {
             true => WRITE.wait_timeout(OWN.lock().unwrap(), AGAIN).unwrap().0,
             false => WRITE.wait_timeout_while(OWN.lock().unwrap(), LOOK, |own| own.waiting.is_empty()).unwrap().0,
         };
-        read_back(&mut own);
-        if own.waiting.is_empty() && own.back.is_empty() {
-            // Looked at again: read where it changed outside (and nothing waits to be written over it).
-            let changed = own.local.as_mut().is_some_and(Local::refresh);
-            if changed {
-                own.shown = own.local.as_ref().unwrap().calendar().clone();
-                publish_own(&own);
-                drop(own);
-                told();
-            }
-            continue;
+        if turn(own, &mut unwritten) {
+            told();
         }
-        // (Those put back first: what was changed here since is so of them.)
-        let back = own.back.clone();
-        let changes = std::mem::take(&mut own.waiting);
-        let waiting: Vec<Edit> = back.iter().map(|text| again(text)).chain(changes.iter().cloned()).collect();
-        let mut local = own.local.take().expect("opened by start");
-        drop(own);
-        let written = local.change(|calendar| {
-            for edit in &waiting {
-                edit(calendar);
-            }
-        });
-        let mut own = OWN.lock().unwrap();
-        if let Ok(Written::Apart(name, _)) = &written {
-            own.apart = Some(name.clone());
-        }
-        if let Err(problem) = &written {
-            if !unwritten {
-                crate::journal::note(format!("calendar: not written ({problem:?})"));
-            }
-        }
-        // (Its file held, or its disk full: what was changed here stays, before what was since, till it is written.)
-        unwritten = matches!(written, Err(local::Problem::Unwritten(_)));
-        if unwritten {
-            own.waiting.splice(0..0, changes);
-        }
-        if written.is_ok() && !back.is_empty() {
-            own.back.retain(|text| !back.contains(text));
-            keep_back(&own);
-        }
-        // Shown as written (or as the file is now, those put back tried again in a while), with what was changed here
-        // since.
-        own.shown = local.calendar().clone();
-        for edit in own.back.iter().map(|text| again(text)).chain(own.waiting.clone()).collect::<Vec<_>>() {
-            edit(&mut own.shown);
-        }
-        own.local = Some(local);
-        publish_own(&own);
-        drop(own);
-        told();
     });
+}
+
+/// What waits written, or, nothing waiting, the file looked at again. Whether what is shown may be another, and whether what
+/// waits is `unwritten` still, to be tried again in a while.
+fn turn(mut own: std::sync::MutexGuard<Own>, unwritten: &mut bool) -> bool {
+    // (Nothing before it is known what is to be put back, nor before what was is let go of: see `Own::back_over`.)
+    let is_read = read_back(&mut own);
+    own.back_over = own.back_over && !keep_back(&own);
+    if !is_read || own.back_over {
+        *unwritten = true;
+        return false;
+    }
+    if own.waiting.is_empty() && own.back.is_empty() {
+        *unwritten = false;
+        // Looked at again: read where it changed outside (and nothing waits to be written over it).
+        let changed = own.local.as_mut().is_some_and(Local::refresh);
+        if changed {
+            own.shown = own.local.as_ref().unwrap().calendar().clone();
+            publish_own(&own);
+        }
+        return changed;
+    }
+    // (Those put back first: what was changed here since is so of them.)
+    let back = own.back.clone();
+    let changes = std::mem::take(&mut own.waiting);
+    let waiting: Vec<Edit> = back.iter().map(|text| again(text)).chain(changes.iter().cloned()).collect();
+    let mut local = own.local.take().expect("opened by start");
+    drop(own);
+    let written = local.change(|calendar| {
+        for edit in &waiting {
+            edit(calendar);
+        }
+    });
+    let mut own = OWN.lock().unwrap();
+    if let Ok(Written::Apart(name, _)) = &written {
+        own.apart = Some(name.clone());
+    }
+    if let Err(problem) = &written {
+        if !*unwritten {
+            crate::journal::note(format!("calendar: not written ({problem:?})"));
+        }
+    }
+    // (Its file held, or its disk full: what was changed here stays, before what was since, till it is written.)
+    *unwritten = matches!(written, Err(local::Problem::Unwritten(_)));
+    if *unwritten {
+        own.waiting.splice(0..0, changes);
+    }
+    // (Changed outside meanwhile, they are in the copy beside it alone: put back in it as it is now, next.)
+    if matches!(written, Ok(Written::Done(_))) && !back.is_empty() {
+        own.back.retain(|text| !back.contains(text));
+        own.back_over = !keep_back(&own);
+    }
+    // Shown as written (or as the file is now, those put back tried again in a while), with what was changed here
+    // since.
+    own.shown = local.calendar().clone();
+    for edit in own.back.iter().map(|text| again(text)).chain(own.waiting.clone()).collect::<Vec<_>>() {
+        edit(&mut own.shown);
+    }
+    own.local = Some(local);
+    publish_own(&own);
+    true
 }
 
 const LOOK: std::time::Duration = std::time::Duration::from_secs(20);
@@ -1051,6 +1088,72 @@ mod tests {
         assert_eq!(now, own.back);
         (own.back, own.waiting, own.shown) = Default::default();
         assert!(keep_back(&own) && !folder.join(name).exists());
+    }
+
+    /// An event put back is put back once, and never over what became of it since: the file it is kept in held as the calendar's is
+    /// written, nothing more is written there till it is let go of. The calendar's own held as Glance starts, what is in it is
+    /// known only as it is read.
+    #[test]
+    fn an_event_put_back_is_never_over_a_newer_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _one = crate::pretending();
+        let path = crate::test_path("calendar-put-back");
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        let open = || Local::open(Folder { path: path.clone(), apart: " (apart)" });
+        let hold = |path: std::path::PathBuf| std::fs::File::options().read(true).share_mode(0).open(path).unwrap();
+        let empty = || Component { name: "VCALENDAR".into(), properties: Vec::new(), components: Vec::new() };
+        let begun = |local: Local| {
+            let mut own = OWN.lock().unwrap();
+            (own.back, own.waiting, own.shown, own.back_unread, own.back_over) = (Vec::new(), Vec::new(), local.calendar().clone(), true, false);
+            own.local = Some(local);
+        };
+        let mut unwritten = false;
+        let mut turns = |times: usize| {
+            for _ in 0..times {
+                turn(OWN.lock().unwrap(), &mut unwritten);
+            }
+        };
+        let titled = |to: &'static str| -> Edit { Arc::new(move |calendar| calendar.components.iter_mut().filter(|c| c.name == "VEVENT").for_each(|c| local::set(c, "SUMMARY", Some(local::property("SUMMARY", to))))) };
+        let written = || std::fs::read_to_string(path.join(local::FILE)).unwrap_or_default();
+        let (folder, name) = back_file();
+        let back = folder.join(name);
+        let _ = std::fs::remove_file(&back);
+        begun(open());
+        let event = ics::read(b"BEGIN:VEVENT\r\nUID:back-3\r\nSUMMARY:before\r\nDTSTART:20261207T090000Z\r\nEND:VEVENT\r\n").unwrap().remove(0);
+        assert!(put_back(LOCAL, vec![event]));
+        let as_kept = std::fs::read(&back).unwrap();
+        let held = hold(back.clone());
+        turns(1);
+        assert!(written().contains("SUMMARY:before"));
+        change_local(titled("since"));
+        turns(3);
+        assert!(!written().contains("since"), "written with the one put back still kept");
+        drop(held);
+        turns(2);
+        assert!(written().contains("SUMMARY:since") && !back.exists());
+        // One an earlier run left kept, the calendar's file held as Glance starts.
+        std::fs::write(&back, &as_kept).unwrap();
+        let held = hold(path.join(local::FILE));
+        begun(open());
+        turns(2);
+        drop(held);
+        turns(2);
+        assert!(written().contains("SUMMARY:since") && !written().contains("before") && !back.exists(), "{}", written());
+        // Kept nowhere, it is not shown, and is put back once it can be.
+        std::fs::write(&back, "[]").unwrap();
+        let held = hold(back.clone());
+        let another = || vec![ics::read(b"BEGIN:VEVENT\r\nUID:back-4\r\nSUMMARY:another\r\nDTSTART:20261207T090000Z\r\nEND:VEVENT\r\n").unwrap().remove(0)];
+        assert!(!put_back(LOCAL, another()) && of_uid(&OWN.lock().unwrap().shown, "back-4").is_empty());
+        drop(held);
+        assert!(put_back(LOCAL, another()) && of_uid(&OWN.lock().unwrap().shown, "back-4").len() == 1);
+        turns(2);
+        assert!(written().contains("back-4") && !back.exists());
+        let mut own = OWN.lock().unwrap();
+        (own.local, own.shown) = (None, empty());
+        publish_own(&own);
+        drop(own);
+        std::fs::remove_dir_all(&path).unwrap();
     }
 
     fn calendar(key: &str, text: &str) -> Calendar {

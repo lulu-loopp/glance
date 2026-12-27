@@ -1095,7 +1095,7 @@ fn a_broken_record_and_a_receipt_written_already_lose_no_file() {
     }
     let so_far = both.receiver.receipts.join(format!("{session}.coming"));
     let written = std::fs::read(&so_far).unwrap();
-    let mut broken = written.clone();
+    let mut broken = written[SoFar::SEEN_ONTO_DISK.len()..].to_vec();
     let last = broken.iter().rposition(|byte| *byte == b'\n').unwrap();
     broken[last + 1..].fill(0);
     std::fs::write(&so_far, &broken).unwrap();
@@ -1120,6 +1120,61 @@ fn a_broken_record_and_a_receipt_written_already_lose_no_file() {
 
 /// A long file is given to its disk as it comes, the end alone left for when it is whole: it comes as it was sent, and given
 /// up it leaves nothing.
+/// The same record by a version that did not see it onto the disk, `cut` of it left by a power cut.
+fn left_of(both: &Both, session: &str, cut: impl FnOnce(&[u8]) -> usize) -> PathBuf {
+    let so_far = both.receiver.receipts.join(format!("{session}.coming"));
+    let written = std::fs::read(&so_far).unwrap();
+    let lines = &written[written.iter().position(|byte| *byte == b'\n').unwrap()..];
+    drop(both.receiver.session.lock().unwrap().take());
+    std::fs::write(&so_far, &lines[..cut(lines)]).unwrap();
+    so_far
+}
+
+/// Nothing shows a record written by such a version to be whole, however it ends: what it does not name stays in the inbox.
+#[test]
+fn a_record_that_may_have_lost_its_end_lets_no_file_go() {
+    let last = |lines: &[u8]| lines.iter().rposition(|byte| *byte == b'\n').unwrap();
+    // (Its last line cut short, gone, and all of it gone.)
+    for (cut, named) in [(&(|lines: &[u8]| last(lines) + 9) as &dyn Fn(&[u8]) -> usize, 1), (&last, 1), (&|_| 0, 0)] {
+        let both = both("lost-end", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+        let (session, upload) = three_offered(&both);
+        for file in ["a", "b"] {
+            assert_eq!(without_certificate(&both, &upload(file), b"hello").0, 200);
+        }
+        let there = in_the_inbox(&both);
+        let so_far = left_of(&both, &session, cut);
+        for _ in 0..2 {
+            let _again = started_again(&both);
+            assert_eq!((in_the_inbox(&both), so_far.exists()), (there.clone(), false));
+            assert_eq!(receipts(&both).iter().map(|receipt| receipt.files.len()).sum::<usize>(), named);
+        }
+    }
+}
+
+/// A record found broken is itself kept, and no file let go of, till what keeps them is on the disk in its place.
+#[test]
+fn a_broken_record_stays_till_what_takes_its_place_is_written() {
+    let both = both("broken-stays", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+    let (session, upload) = three_offered(&both);
+    for file in ["a", "b"] {
+        assert_eq!(without_certificate(&both, &upload(file), b"hello").0, 200);
+    }
+    let there = in_the_inbox(&both);
+    let so_far = left_of(&both, &session, |lines| lines.len() - 5);
+    // (A folder is in its way, as the drive full would be.)
+    let kept = both.receiver.receipts.join(format!("{session}-lost.broken"));
+    std::fs::create_dir(&kept).unwrap();
+    let again = started_again(&both);
+    again.expire();
+    assert_eq!((in_the_inbox(&both), so_far.exists(), receipts(&both).len()), (there.clone(), true, 0));
+    std::fs::remove_dir(&kept).unwrap();
+    again.expire();
+    assert_eq!((in_the_inbox(&both), so_far.exists(), kept.is_file(), receipts(&both)[0].files.len()), (there, false, true, 1));
+}
+
+/// What was written down of a sending as it came, held by another program as the helper starts, is given its receipt once it can
+/// be read, once: a sending that goes on meanwhile is not taken for one that ended.
+#[cfg(windows)]
 #[test]
 fn a_long_file_is_given_to_the_disk_as_it_comes() {
     let inbox = crate::test_path("nearby-long");

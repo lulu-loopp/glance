@@ -270,12 +270,12 @@ fn follow() {
         }
         let begun = Some(Instant::now());
         if recovered.as_ref() != Some(&folder.path) {
-            folder.put_back_cut_short();
-            recovered = Some(folder.path.clone());
+            recovered = folder.put_back_cut_short().0.then(|| folder.path.clone());
         }
         let (notes, unread) = folder.all(&read_last().notes);
         // (One is held by another program, which tells of nothing as it lets go of it: looked at again in a moment.)
-        if unread {
+        // (Nor what a save cut short left be put back.)
+        if unread || recovered.is_none() {
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_secs(1));
                 read_again();

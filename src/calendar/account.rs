@@ -209,12 +209,13 @@ fn kept_of(key: &str) -> std::io::Result<Kept> {
     Ok(crate::kept::json(&folder().join(file(key, "json")))?.unwrap_or_default())
 }
 
-fn keep(key: &str, kept: &Kept) {
+fn keep(key: &str, kept: &Kept) -> bool {
     let dir = folder();
     let written = std::fs::create_dir_all(&dir).and_then(|()| crate::elevation::write_in_place(&dir, &file(key, "json"), &serde_json::to_vec(kept).unwrap_or_default()));
-    if let Err(error) = written {
+    if let Err(error) = &written {
         crate::journal::note(format!("calendar: an account not kept ({error})"));
     }
+    written.is_ok()
 }
 
 /// The refresh token kept of the account `key`.
@@ -295,6 +296,8 @@ struct Live {
     kept: Kept,
     /// What is kept of it cannot be read yet: nothing is written over it, and nothing is asked of its provider, till it is.
     unread: bool,
+    /// The moves settled that were told of, and are kept as not (see `tell_moves`).
+    told: Vec<String>,
     shown: HashMap<String, Component>,
     access: Option<(String, Instant)>,
     standing: Standing,
@@ -311,7 +314,7 @@ struct Live {
 
 impl Live {
     fn new(account: CalendarAccount, kept: Kept) -> Live {
-        Live { account, kept, unread: false, shown: HashMap::new(), access: None, standing: Standing::Reading, refused: None, sending: false, nudged: true, gone: false, revoke: None }
+        Live { account, kept, unread: false, told: Vec::new(), shown: HashMap::new(), access: None, standing: Standing::Reading, refused: None, sending: false, nudged: true, gone: false, revoke: None }
     }
 
     /// `account` as it was last kept.
@@ -339,11 +342,9 @@ impl Live {
         Ok(())
     }
 
-    /// What is kept of it written, unless it was disconnected (its files let go of), or was not read yet.
-    fn keep(&self) {
-        if !self.gone && !self.unread {
-            keep(&self.account.key, &self.kept);
-        }
+    /// What is kept of it written, unless it was disconnected (its files let go of), or was not read yet: whether it is.
+    fn keep(&self) -> bool {
+        !self.gone && !self.unread && keep(&self.account.key, &self.kept)
     }
 
     /// What is wrong with it, said: none where it is well (read, or being read).
@@ -468,13 +469,19 @@ fn tell_moves(account: &Arc<Account>) {
     // (Each on its own: one that cannot be yet holds back none after it.)
     let settled = account.live.lock().unwrap().kept.settled.clone();
     for settled in settled {
+        // (Told, and that not kept: told no more, for what it was told of may be changed since.)
+        let is_told = account.live.lock().unwrap().told.contains(&settled.id);
         // (Not taken back safely yet: kept, and told again next.)
-        if !tell(settled.clone()) {
+        if !is_told && !tell(settled.clone()) {
             continue;
         }
         let mut live = account.live.lock().unwrap();
         live.kept.settled.retain(|one| one.id != settled.id);
-        live.keep();
+        live.told.retain(|id| *id != settled.id);
+        if !live.keep() && !live.gone {
+            live.told.push(settled.id.clone());
+            live.kept.settled.push(settled);
+        }
     }
 }
 
@@ -695,7 +702,17 @@ fn publish(live: &mut Live) {
 /// `edit` made to the calendar `key` (an account's) as it is shown: shown at once, each event it changed sent after
 /// (see `run`). Whether the calendar is one that may be written.
 pub fn change(key: &str, edit: impl FnOnce(&mut Component)) -> bool {
-    make(key, Making::Change, edit)
+    make(key, Making::Change, edit).is_some()
+}
+
+/// `edit` made to the calendar `key` to put an event back in it: whether it is kept there on the disk, and shown and sent only
+/// then (none: there is no such calendar, or it may not be written).
+pub(super) fn put_back(key: &str, edit: impl FnOnce(&mut Component)) -> Option<bool> {
+    // (Not read yet, it is not known what it has.)
+    if account_of(key)?.live.lock().unwrap().unread {
+        return Some(false);
+    }
+    make(key, Making::Back, edit)
 }
 
 /// An event being moved between calendars of two accounts (or from the local one): the tie its making and its taking
@@ -738,9 +755,12 @@ pub fn moving(from: &str, uid: &str, events: &[Component]) -> Moving {
 pub fn move_in(key: &str, uid: &str, events: Vec<Component>, moving: Moving) -> bool {
     let Moving { id, from } = moving;
     let tie = Tie { id: id.clone(), made: vec![uid.to_string()], from: Some(from.clone()) };
-    let added = make(key, Making::In(tie), |calendar| events.into_iter().for_each(|event| crate::calendar::edit::add(calendar, event)));
+    let added = make(key, Making::In(tie), |calendar| events.into_iter().for_each(|event| crate::calendar::edit::add(calendar, event))) == Some(true);
     if !added {
-        tell(MoveOver { id, made: false, from });
+        match &from.events {
+            Some(events) => store::not_moved(&from.calendar, events_in(events)),
+            None => _ = tell(MoveOver { id, made: false, from }),
+        }
     }
     added
 }
@@ -758,21 +778,25 @@ impl Moving {
 }
 
 /// What an edit of a calendar is made for: a change to it, an event moved into it (what ties it to where it was), or
-/// one moved out of it (the tie waited for).
+/// one moved out of it (the tie waited for), or put back in it.
 enum Making {
     Change,
+    Back,
     In(Tie),
     Out(String),
 }
 
-fn make(key: &str, making: Making, edit: impl FnOnce(&mut Component)) -> bool {
-    let Some(account) = account_of(key) else { return false };
+/// `edit` made to the calendar `key` for `making`: whether that is kept on the disk (none: the calendar may not be written). An
+/// event moved into it, or put back, that is not is not in it.
+fn make(key: &str, making: Making, edit: impl FnOnce(&mut Component)) -> Option<bool> {
+    let account = account_of(key)?;
     let mut live = account.live.lock().unwrap();
     if live.gone {
-        return false;
+        return None;
     }
-    let Some(calendar) = live.kept.calendars.iter().find(|c| calendar_key(&live.account.key, &c.id) == key).filter(|c| c.writable).map(|c| c.id.clone()) else { return false };
-    let Some(before) = live.shown.get(key).cloned() else { return false };
+    let Some(calendar) = live.kept.calendars.iter().find(|c| calendar_key(&live.account.key, &c.id) == key).filter(|c| c.writable).map(|c| c.id.clone()) else { return None };
+    let before = live.shown.get(key).cloned()?;
+    let was = matches!(making, Making::In(_) | Making::Back).then(|| live.kept.clone());
     let mut after = before.clone();
     edit(&mut after);
     let provider = live.account.provider;
@@ -787,9 +811,9 @@ fn make(key: &str, making: Making, edit: impl FnOnce(&mut Component)) -> bool {
             let before = was.map(|event| ics::written(&[event]));
             live.kept.outbox.push(Op { calendar: calendar.clone(), uid, before, after: None, at: now_seconds(), series_time: false, to: None, ties: Vec::new(), waits: Some(id.clone()) });
         }
-        live.keep();
+        let kept = live.keep();
         publish(&mut live);
-        return true;
+        return Some(kept);
     }
     if provider == Provider::Microsoft {
         // (Outlook's colours are Glance's own: kept here, never sent. First those gone, then those there are.)
@@ -825,13 +849,17 @@ fn make(key: &str, making: Making, edit: impl FnOnce(&mut Component)) -> bool {
         let skip = usize::from(live.sending);
         in_turn(&mut live.kept.outbox[skip..], &ties);
     }
-    live.keep();
+    let kept = live.keep();
+    if let Some(was) = was.filter(|_| !kept) {
+        live.kept = was;
+        return Some(false);
+    }
     publish(&mut live);
     live.nudged = true;
     account.wake.notify_one();
     drop(live);
     tell_moves(&account);
-    true
+    Some(kept)
 }
 
 /// The changes of `ops` tied by `ties`, and those tied to them in turn (an event made of two already), put in the order
@@ -1696,6 +1724,58 @@ mod tests {
         assert!(outbox(&from).is_empty() && titles(&there) == ["new"]);
         answered(false);
         assert!(titles(&there).is_empty() && titles(&was).contains(&"new".to_string()) && outbox(&from)[0].makes());
+        let_go(&from, &was);
+        let_go(&to, &there);
+    }
+
+    /// An event refused where it was moved is put back once, and never over what became of it since: where the account it was in
+    /// cannot keep it, it is not shown there till it can. Where that it was told of cannot be kept, it is not told of again.
+    #[test]
+    fn an_event_put_back_in_an_account_is_never_over_a_newer_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _one = crate::pretending();
+        let hold = |of: &Arc<Account>| std::fs::File::options().read(true).share_mode(0).open(folder().join(file(&of.live.lock().unwrap().account.key, "json"))).unwrap();
+        let titles = |key: &str| -> Vec<String> { store::snapshot().calendars.iter().find(|c| c.key == key).map(|c| c.records.iter().filter_map(|r| r.master.as_ref()?.text("SUMMARY")).collect()).unwrap_or_default() };
+        let titled = |to: &'static str| move |calendar: &mut Component| crate::calendar::local::set(&mut calendar.components[0], "SUMMARY", Some(crate::calendar::local::property("SUMMARY", to)));
+        let settled = |of: &Arc<Account>| kept_of(&of.live.lock().unwrap().account.key).unwrap().settled.len();
+        let (from, was) = running_google(Vec::new());
+        let (to, there) = running_google(Vec::new());
+        let refused = || {
+            let mut live = to.live.lock().unwrap();
+            let op = live.kept.outbox.remove(0);
+            let_go_together(&mut live.kept, &op);
+            live.keep();
+            publish(&mut live);
+        };
+        let moved = |uid: &str| {
+            let new = calendar(&format!("BEGIN:VEVENT\r\nUID:{uid}\r\nDTSTART;VALUE=DATE:20261209\r\nSUMMARY:before\r\nEND:VEVENT\r\n")).components;
+            assert!(change(&was, |calendar| calendar.components.extend(new)));
+            store::move_to(&was, uid, &there).unwrap();
+            assert!(titles(&was).is_empty());
+            refused();
+        };
+        moved("n1");
+        let held = hold(&from);
+        tell_moves(&to);
+        assert!(titles(&was).is_empty() && from.live.lock().unwrap().kept.outbox.is_empty(), "shown, or to be sent, and not kept");
+        drop(held);
+        tell_moves(&to);
+        assert_eq!((titles(&was), settled(&to)), (vec!["before".to_string()], 0));
+        // Put back, and that not kept: changed since, or taken away.
+        for taken_away in [false, true] {
+            assert!(change(&was, |calendar| calendar.components.clear()));
+            moved(if taken_away { "n3" } else { "n2" });
+            let held = hold(&to);
+            tell_moves(&to);
+            assert_eq!(titles(&was), ["before"]);
+            assert!(if taken_away { change(&was, |calendar| calendar.components.clear()) } else { change(&was, titled("since")) });
+            tell_moves(&to);
+            drop(held);
+            assert_eq!(settled(&to), 1);
+            tell_moves(&to);
+            let left: &[&str] = if taken_away { &[] } else { &["since"] };
+            assert_eq!((titles(&was), settled(&to)), (left.iter().map(|title| title.to_string()).collect(), 0));
+        }
         let_go(&from, &was);
         let_go(&to, &there);
     }
