@@ -16,6 +16,9 @@ use windows::core::w;
 const SMBUS_PIIX4: &[u8] = include_bytes!("../pawnio-modules/SmbusPIIX4.bin");
 const SMBUS_I801: &[u8] = include_bytes!("../pawnio-modules/SmbusI801.bin");
 
+/// Intel's again, of release 0.2.9, for the one thing the releases since do not do: see `let_go`.
+const SMBUS_I801_LETS_GO: &[u8] = include_bytes!("../pawnio-modules/SmbusI801-0.2.9.bin");
+
 /// The lock every program using the SMBus takes around its transfers.
 const SMBUS_LOCK: windows::core::PCWSTR = w!("Global\\Access_SMBUS.HTP.Method");
 
@@ -179,8 +182,15 @@ impl Dimms {
     /// `looked_for`), or else says why not.
     pub fn open() -> Result<Self, Missing> {
         let looked = looked_for(&crate::smbios::table(), crate::laptop::role())?;
-        let module = Module::load(SMBUS_PIIX4).or_else(|_| Module::load(SMBUS_I801)).map_err(|_| Missing::NoDriver)?;
+        // (Each loads where its controller is, and only there.)
+        let amd = Module::load(SMBUS_PIIX4);
+        let intel = amd.is_err();
+        let module = amd.or_else(|_| Module::load(SMBUS_I801)).map_err(|_| Missing::NoDriver)?;
         let _lock = NamedLock::acquire(SMBUS_LOCK, 1000).ok_or(Missing::BusHeld)?;
+        if intel && !answers(&module) {
+            let_go();
+            crate::journal::note(format!("memory sensors: the SMBus was left in use by the PC's firmware, and is let go of (it answers now: {})", answers(&module)));
+        }
         // Whether any transfer finished, answered or found nothing there, and whether the bus was given up on: its
         // first transfer timed out, and each other would hold the bus as long for nothing.
         let (heard, silent) = (std::cell::Cell::new(false), std::cell::Cell::new(false));
@@ -293,6 +303,22 @@ fn transfer(module: &Module, address: u64, register: u64, protocol: u64) -> Resu
     match module.call("ioctl_smbus_xfer", &[address, READ, register, protocol], &mut out) {
         Ok(_) => Ok(out[0]),
         Err(error) => Err(unread(error.code())),
+    }
+}
+
+/// Whether a transfer finishes on the bus, one that found nothing there too.
+fn answers(module: &Module) -> bool {
+    transfer(module, SPD5118_ADDRESSES.start, SPD5118_TYPE.0, BYTE_DATA) != Err(Unread::TimedOut)
+}
+
+/// Intel's controller has a flag that says it is in use (INUSE_STS), for the firmware and the system to take turns. Some
+/// boards' firmware (ASUS's for Arrow Lake) leaves it set as the PC starts, and the module waits for it at each transfer
+/// till it gives up. Release 0.2.9 of it waits as long, and then lets go of the flag whether it was its own or not, which
+/// the ones since do not (see PawnIO.Modules' issue 187 and pull request 137). So one read by it, whatever it comes to,
+/// frees the bus till the next start. Only with `SMBUS_LOCK` held, so that no program is in the midst of a transfer.
+fn let_go() {
+    if let Ok(module) = Module::load(SMBUS_I801_LETS_GO) {
+        let _ = transfer(&module, SPD5118_ADDRESSES.start, SPD5118_TYPE.0, BYTE_DATA);
     }
 }
 
