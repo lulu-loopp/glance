@@ -8,9 +8,9 @@
 //! The to-do note is not among the notes listed (see `notes::listed`): notes are notes, to-dos are to-dos.
 
 use std::fmt::Write as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use crate::notes::store::Stamp;
 use crate::notes::{Folder, Note, Written};
@@ -512,6 +512,50 @@ pub fn but_todo(notes: &[Note]) -> Vec<Note> {
 pub struct Reading {
     pub notes: Arc<Vec<Note>>,
     pub begun: Option<Instant>,
+    /// The folder they were read in.
+    pub folder: PathBuf,
+    pub todo: There,
+}
+
+/// Whether the to-do note is known, as the notes were read.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum There {
+    /// It is not: the notes were never read, or it cannot be read now (it may be among them as it was read last).
+    #[default]
+    Unread,
+    /// The notes' folder is not there (its drive taken out, or none made yet).
+    Away,
+    /// It is as it was read, or there is none.
+    Read,
+}
+
+impl Reading {
+    /// `folder` read now, `last` the reading before, and whether all that is there could be read.
+    pub fn of(folder: &Folder, last: &Reading) -> (Reading, bool) {
+        let begun = Some(Instant::now());
+        let found = folder.found(if last.folder == folder.path { &last.notes } else { &[] });
+        let todo = match found.there {
+            Some(false) => There::Away,
+            Some(true) if !found.unread.iter().any(|name| NAMES.iter().any(|todo| name.eq_ignore_ascii_case(todo))) => There::Read,
+            _ => There::Unread,
+        };
+        let whole = found.is_whole();
+        (Reading { notes: Arc::new(found.notes), begun, folder: folder.path.clone(), todo }, whole)
+    }
+}
+
+/// The to-dos, as far as they are known (see `Todos::standing`).
+#[derive(Clone, PartialEq, Debug)]
+pub enum Standing {
+    /// They were not read yet, for their note cannot be.
+    Unread,
+    /// The notes' folder is not there, nor was anything changed here since.
+    Away,
+    /// As they are now (none where there is no note of them).
+    Known(List),
+    /// As they were read last, and changed here since: their note cannot be read now, or was changed outside and is not taken
+    /// yet, what was changed here waiting to be written. What else it has now is not known.
+    Was(List),
 }
 
 /// Where the to-do note is, as the program that follows the notes' folder has it.
@@ -542,6 +586,10 @@ pub struct Todos {
 /// written on a thread of its own (see `change`); one made outside (another editor, a sync) is taken as the notes are
 /// read again, where nothing made here waits to be written.
 struct State {
+    /// Whether the note was known as the notes were last read, and whether it is not known to be as it is here, but for what was
+    /// changed here (see `Standing::Was`).
+    there: There,
+    outdated: bool,
     /// The note's name in the folder (none: there is none yet).
     name: Option<String>,
     list: List,
@@ -570,11 +618,18 @@ impl State {
     /// as last read or written here, and nothing made here waits to be written, nor was written since that reading was
     /// begun. Gone from the folder: no items.
     fn follow(&mut self, read: &Reading) {
-        if self.made != self.written || self.wrote.is_some_and(|wrote| read.begun.is_none_or(|begun| begun < wrote)) {
+        if self.wrote.is_some_and(|wrote| read.begun.is_none_or(|begun| begun < wrote)) {
             return;
         }
         let note = note_of(&read.notes);
         let now = note.map(|note| (note.name.clone(), note.stamp));
+        let waits = self.made != self.written;
+        let is_same = |note: &Note| self.name.as_deref() == Some(note.name.as_str()) && self.stamp.is_some_and(|stamp| stamp.same(&note.stamp));
+        self.outdated = read.todo == There::Unread || (waits && now != self.seen && !note.is_some_and(is_same));
+        self.there = read.todo;
+        if waits {
+            return;
+        }
         if now == self.seen {
             return;
         }
@@ -601,7 +656,7 @@ fn place(list: &List, n: usize, item: &Item) -> Option<usize> {
 
 impl Todos {
     pub const fn new(within: &'static dyn Within) -> Todos {
-        Todos { within, state: Mutex::new(State { name: None, list: List { lines: Vec::new(), ended: false }, stamp: None, seen: None, wrote: None, made: 0, written: 0, failed: None, writing: false, was: Vec::new() }), write: Condvar::new(), wrote: Condvar::new() }
+        Todos { within, state: Mutex::new(State { there: There::Unread, outdated: false, name: None, list: List { lines: Vec::new(), ended: false }, stamp: None, seen: None, wrote: None, made: 0, written: 0, failed: None, writing: false, was: Vec::new() }), write: Condvar::new(), wrote: Condvar::new() }
     }
 
     /// As the notes read last have it, where nothing made here waits to be written.
@@ -624,11 +679,16 @@ impl Todos {
         self.now().list.clone()
     }
 
-    /// The to-do note's items as they are now, none where there is no to-do note: none written yet, or its folder not to
-    /// be reached (a drive taken out). Not that it holds none.
-    pub fn read(&self) -> Option<List> {
+    /// The to-do note's items as they are now, as far as they are known.
+    pub fn standing(&self) -> Standing {
         let state = self.now();
-        (state.name.is_some() || state.made != state.written).then(|| state.list.clone())
+        let waits = state.made != state.written;
+        match state.there {
+            There::Unread if state.name.is_none() && !waits => Standing::Unread,
+            There::Away if !waits => Standing::Away,
+            _ if state.outdated => Standing::Was(state.list.clone()),
+            _ => Standing::Known(state.list.clone()),
+        }
     }
 
     /// `text` added as an item, first among those not done, its time the one its words name (see `words`), or `due`
@@ -717,6 +777,7 @@ impl Todos {
             let failed = state.failed.take();
             match written {
                 Ok(written) => {
+                    (state.there, state.outdated) = (There::Read, matches!(written, Written::Apart(..)));
                     // (Changed outside meanwhile: what was written here is beside it; it is taken as it is there now.)
                     state.stamp = if let Written::Done(stamp) = written { Some(stamp) } else { None };
                     state.written = made;
@@ -746,18 +807,16 @@ impl Todos {
         self.state.lock().unwrap().failed.is_some()
     }
 
-    /// Glance going: what was changed here is waited for to be written, `most` long. Where it is not then, or could not be,
+    /// Glance going: what was changed here is waited for to be written, till `until`. Where it is not then, or could not be,
     /// the note as it is here is put in the folder `aside`, as a note that cannot be kept is, not lost with it.
-    pub fn ends(&self, most: Duration, aside: &Path) {
+    pub fn ends(&self, until: Instant, aside: &Path) {
         let state = self.state.lock().unwrap();
-        let state = self.wrote.wait_timeout_while(state, most, |state| state.writing || (state.made != state.written && state.failed != Some(state.made))).unwrap().0;
+        let state = self.wrote.wait_timeout_while(state, until.saturating_duration_since(Instant::now()), |state| state.writing || (state.made != state.written && state.failed != Some(state.made))).unwrap().0;
         if state.made == state.written {
             return;
         }
         let name = state.name.as_deref().unwrap_or_else(|| self.within.name());
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis());
-        let path = aside.join(format!("{} {now}.md", name.strip_suffix(".md").unwrap_or(name)));
-        let put = std::fs::create_dir_all(aside).and_then(|()| std::fs::write(&path, state.list.written()));
+        let (path, put) = crate::notes::store::put_aside(aside, name, &state.list.written());
         crate::journal::note(match put {
             Ok(()) => format!("to-do: what was changed could not be written; it is in {}", path.display()),
             Err(error) => format!("to-do: what was changed could not be written, nor put in {} ({error})", path.display()),
@@ -792,9 +851,9 @@ pub fn list() -> List {
     TODOS.list()
 }
 
-/// None: there is no to-do note (see `Todos::read`).
-pub fn read() -> Option<List> {
-    TODOS.read()
+/// As far as they are known (see `Todos::standing`).
+pub fn standing() -> Standing {
+    TODOS.standing()
 }
 
 pub fn add(text: &str, due: Option<Due>) -> Option<String> {
@@ -830,8 +889,8 @@ pub fn unsaved() -> bool {
 }
 
 /// Glance going: what is changed here written, or put aside (see `Todos::ends`).
-pub fn ends() {
-    TODOS.ends(std::time::Duration::from_secs(5), &crate::notes::aside());
+pub fn ends(until: Instant) {
+    TODOS.ends(until, &crate::notes::aside());
 }
 
 #[cfg(test)]
@@ -966,7 +1025,6 @@ mod tests {
         assert_eq!(sunday.week_from(0), Day { year: 2026, month: 11, day: 23 });
     }
 
-    use std::path::PathBuf;
     use std::sync::mpsc::channel;
     use std::sync::OnceLock;
 
@@ -977,8 +1035,7 @@ mod tests {
 
     impl Within for Read {
         fn notes(&self) -> Reading {
-            let begun = Some(Instant::now());
-            Reading { notes: Arc::new(self.folder().notes()), begun }
+            Reading::of(&self.folder(), &Reading::default()).0
         }
 
         fn folder(&self) -> Folder {
@@ -1023,7 +1080,7 @@ mod tests {
         is_told();
         assert!(TODOS.unsaved() && TODOS.list().items().len() == 1);
         let aside = place.join("aside");
-        TODOS.ends(Duration::from_secs(30), &aside);
+        TODOS.ends(Instant::now() + Duration::from_secs(30), &aside);
         let put: Vec<_> = std::fs::read_dir(&aside).unwrap().map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap()).collect();
         assert_eq!(put, ["- [ ] Water the plants\n"]);
 
@@ -1033,7 +1090,7 @@ mod tests {
         assert!(!TODOS.unsaved());
         assert_eq!(std::fs::read_to_string(place.join("notes").join(NAMES[1])).unwrap(), "- [ ] Water the plants\n");
         TODOS.add("Read", None);
-        TODOS.ends(Duration::from_secs(30), &aside);
+        TODOS.ends(Instant::now() + Duration::from_secs(30), &aside);
         assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 1, "written, nothing more is put aside");
         assert!(std::fs::read_to_string(place.join("notes").join(NAMES[1])).unwrap().contains("Read"));
         std::fs::remove_dir_all(place).unwrap();
@@ -1064,8 +1121,8 @@ mod tests {
         TODOS.start(move || _ = tell.send(()));
         let is_written = || told.recv_timeout(Duration::from_secs(5)).expect("written");
         let read = || {
-            let begun = Some(Instant::now());
-            Reading { notes: Arc::new(Slow.folder().notes()), begun }
+            let last = LAST.lock().unwrap().clone().unwrap_or_default();
+            Reading::of(&Slow.folder(), &last).0
         };
         let publish = |reading: Reading| TODOS.others_with(|| *LAST.lock().unwrap() = Some(reading));
 
@@ -1080,6 +1137,15 @@ mod tests {
         let files = || std::fs::read_dir(place).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
         assert_eq!((files(), TODOS.list().items().len()), (vec![NAMES[1].to_string()], 3));
         assert!(!publish(read()));
+        assert!(matches!(TODOS.standing(), Standing::Known(_)));
+        // (Held by another program, they are as they were read last, and known to be that.)
+        let held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            std::fs::File::options().read(true).share_mode(0).open(place.join(NAMES[1])).unwrap()
+        };
+        assert!(!publish(read()));
+        assert!(matches!(TODOS.standing(), Standing::Was(list) if list.items().len() == 3));
+        drop(held);
         std::fs::write(place.join(NAMES[1]), "- [ ] Call home\n").unwrap();
         assert!(publish(read()) && TODOS.list().items().len() == 1);
         std::fs::remove_dir_all(place).unwrap();
@@ -1091,7 +1157,7 @@ mod tests {
     fn the_to_dos_are_kept_in_their_note() {
         static TODOS: Todos = Todos::new(&Read);
         let folder = AT.get_or_init(|| crate::test_path("todos"));
-        assert!(TODOS.read().is_none(), "there is no note of them yet");
+        assert!(matches!(TODOS.standing(), Standing::Away | Standing::Known(_)) && TODOS.list().items().is_empty(), "there is no note of them yet");
         let (told, written) = channel();
         TODOS.start(move || _ = told.send(()));
         let is_written = || written.recv_timeout(Duration::from_secs(5)).expect("written");

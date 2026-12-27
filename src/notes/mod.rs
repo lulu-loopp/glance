@@ -108,14 +108,9 @@ pub fn shown() -> Arc<Vec<Note>> {
 pub fn read_last() -> Reading {
     #[cfg(any(test, feature = "studio"))]
     if let Some((notes, _)) = PRETENDED.with(|pretended| pretended.borrow().clone()) {
-        return Reading { notes, begun: Some(Instant::now()) };
+        return Reading { notes, begun: Some(Instant::now()), folder: PathBuf::new(), todo: crate::todo::There::Read };
     }
     SHOWN.lock().unwrap().clone().unwrap_or_default()
-}
-
-/// Whether the notes' folder has been read yet (till it is, there are no notes, nor to-dos).
-pub fn read_yet() -> bool {
-    SHOWN.lock().unwrap().is_some()
 }
 
 /// The notes listed as notes: all but the to-do note, which is the to-dos' (see `todo`).
@@ -268,29 +263,29 @@ fn follow() {
         if !watched.as_ref().is_some_and(|watch| nearest.as_deref().is_some_and(|nearest| watch.follows(nearest))) {
             watched = nearest.and_then(|path| Watch::start(path, &folder.path));
         }
-        let begun = Some(Instant::now());
         if recovered.as_ref() != Some(&folder.path) {
             recovered = folder.put_back_cut_short().0.then(|| folder.path.clone());
         }
-        let (notes, unread) = folder.all(&read_last().notes);
+        let last = SHOWN.lock().unwrap().clone().unwrap_or_default();
+        let (reading, whole) = Reading::of(&folder, &last);
         // (One is held by another program, which tells of nothing as it lets go of it: looked at again in a moment.)
         // (Nor what a save cut short left be put back.)
-        if unread || recovered.is_none() {
+        if !whole || recovered.is_none() {
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_secs(1));
                 read_again();
             });
         }
-        let now: Vec<(String, store::Stamp, Colour)> = notes.iter().map(|note| (note.name.clone(), note.stamp, note.colour)).collect();
+        let now: Vec<(String, store::Stamp, Colour)> = reading.notes.iter().map(|note| (note.name.clone(), note.stamp, note.colour)).collect();
         let others = now != held || SHOWN.lock().unwrap().is_none();
         // (The to-dos may be others though the notes are not: what was read as they were written here is not taken for them.)
         let todos = crate::todo::TODOS.others_with(|| {
             if others {
                 held = now;
-                *LISTED.lock().unwrap() = Some(Arc::new(but_todo(&notes)));
-                *SHOWN.lock().unwrap() = Some(Reading { notes: Arc::new(notes), begun });
+                *LISTED.lock().unwrap() = Some(Arc::new(but_todo(&reading.notes)));
+                *SHOWN.lock().unwrap() = Some(reading);
             } else if let Some(shown) = SHOWN.lock().unwrap().as_mut() {
-                shown.begun = begun;
+                *shown = Reading { notes: shown.notes.clone(), ..reading };
             }
         });
         if others || todos {

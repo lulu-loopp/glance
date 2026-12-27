@@ -6,6 +6,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -806,6 +807,16 @@ fn clipboard_pasted(owner: HWND) -> Option<crate::notes::edit::Pasted> {
     let html = unsafe { RegisterClipboardFormatW(windows::core::w!("HTML Format")) };
     let written = clipboard_data(owner, html, 1).and_then(|bytes| crate::notes::html::pasted(&bytes));
     written.filter(|written| !written.text.is_empty()).or_else(|| text.map(plain))
+}
+
+/// How long a note is waited for to be kept where something else waits on it: its window closing, Glance going.
+pub const KEPT_WITHIN: Duration = Duration::from_secs(5);
+/// How much longer Glance waits, as it goes, for what could not be kept by then to be put aside.
+pub const ASIDE_WITHIN: Duration = Duration::from_secs(3);
+
+/// Said of a note that could not be kept.
+fn not_saved(lang: Lang) -> String {
+    lang.pick("未能保存，请检查便签文件夹，稍后将再次尝试", "Couldn't save. Check the notes folder. Glance will try again").to_string()
 }
 
 /// How keeping a note on a thread of its own goes (see `Writing::keep_soon`): all written is kept, it is under way, or
@@ -1680,21 +1691,32 @@ impl Writing {
         changed
     }
 
-    /// Kept in its file now, where what is written is not kept yet (see `kept`), a keeping under way on its thread (see
-    /// `keep_soon`) waited for first. Whether all that was written is kept now (a failure leaves it not kept, saying so).
+    /// Kept in its file now, waited for as long as something else may wait on it (see `keep_by`).
     pub fn keep(&mut self, lang: Lang) -> bool {
-        if let Some(keeping) = self.keeping.take() {
-            let told = keeping.told.recv().ok();
-            if let Some(told) = told {
-                let _ = self.took_kept(told, keeping.edits, lang);
+        self.keep_by(Instant::now() + KEPT_WITHIN, lang)
+    }
+
+    /// Kept in its file now, where what is written is not kept yet (see `kept`), a keeping under way on its thread (see
+    /// `keep_soon`) waited for first: till `until` and no longer, for a folder on the network may never answer. Whether all
+    /// that was written is kept now (a failure leaves it not kept, saying so).
+    pub fn keep_by(&mut self, until: Instant, lang: Lang) -> bool {
+        self.wait(until, lang);
+        if self.keeping.is_none() && self.keep_soon(lang) == Keeping::Under {
+            self.wait(until, lang);
+        }
+        self.keeping.is_none() && self.kept_already()
+    }
+
+    /// The keeping under way waited for, and how it went taken in. Under way still at `until`, it goes on.
+    fn wait(&mut self, until: Instant, lang: Lang) {
+        let Some(keeping) = self.keeping.take() else { return };
+        match keeping.told.recv_timeout(until.saturating_duration_since(Instant::now())) {
+            Ok(told) => _ = self.took_kept(told, keeping.edits, lang),
+            Err(waited) => {
+                self.said = Some(not_saved(lang));
+                self.keeping = (waited == std::sync::mpsc::RecvTimeoutError::Timeout).then_some(keeping);
             }
         }
-        if self.kept_already() {
-            return true;
-        }
-        let edits = self.edits;
-        let told = kept(&self.store(), self.name.clone(), self.editor.text(), self.colour, self.stamp, lang);
-        self.took_kept(told, edits, lang) && !self.unkept
     }
 
     /// Kept in its file on a thread of its own (a drive slow to answer, one on the network gone, never holds the
@@ -1762,7 +1784,7 @@ impl Writing {
                 self.name = Some(apart);
             }
             Err(_) => {
-                self.said = Some(lang.pick("未能保存，请检查便签文件夹，稍后将再次尝试", "Couldn't save. Check the notes folder. Glance will try again").to_string());
+                self.said = Some(not_saved(lang));
                 return false;
             }
         }
@@ -1776,10 +1798,7 @@ impl Writing {
     /// Glance going (or the note's window), with what is written not kept and not to be: put beside Glance's settings,
     /// in "unsaved notes", not lost with it (and said so in the journal).
     pub fn put_aside(&self) {
-        let stem = self.name.as_deref().and_then(|name| std::path::Path::new(name).file_stem()).map_or_else(|| "note".to_string(), |stem| stem.to_string_lossy().into_owned());
-        let dir = crate::notes::aside();
-        let path = dir.join(format!("{stem} {}.md", crate::station::now_ms()));
-        let put = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, self.editor.text()));
+        let (path, put) = crate::notes::store::put_aside(&crate::notes::aside(), self.name.as_deref().unwrap_or("note.md"), &self.editor.text());
         crate::journal::note(match put {
             Ok(()) => format!("note: what was written could not be kept; it is in {}", path.display()),
             Err(error) => format!("note: what was written could not be kept, nor put in {} ({error})", path.display()),

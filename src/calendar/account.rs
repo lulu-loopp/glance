@@ -296,6 +296,8 @@ struct Live {
     kept: Kept,
     /// What is kept of it cannot be read yet: nothing is written over it, and nothing is asked of its provider, till it is.
     unread: bool,
+    /// Whether its provider was asked what it has since Glance started: till then it is as it was as Glance ran last.
+    asked: bool,
     /// The moves settled that were told of, and are kept as not (see `tell_moves`).
     told: Vec<String>,
     shown: HashMap<String, Component>,
@@ -314,7 +316,7 @@ struct Live {
 
 impl Live {
     fn new(account: CalendarAccount, kept: Kept) -> Live {
-        Live { account, kept, unread: false, told: Vec::new(), shown: HashMap::new(), access: None, standing: Standing::Reading, refused: None, sending: false, nudged: true, gone: false, revoke: None }
+        Live { account, kept, unread: false, asked: false, told: Vec::new(), shown: HashMap::new(), access: None, standing: Standing::Reading, refused: None, sending: false, nudged: true, gone: false, revoke: None }
     }
 
     /// `account` as it was last kept.
@@ -531,6 +533,29 @@ fn released(account: &Arc<Account>, id: &str, made: bool) {
 
 /// The accounts' keys in the settings' order.
 static ORDER: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The accounts the settings have whose calendars are not shown yet: not begun, not to be read now, or with none read of them
+/// before.
+pub(super) fn awaited() -> Vec<String> {
+    let accounts = ACCOUNTS.lock().unwrap().clone();
+    let shown = |key: &str| {
+        accounts.iter().any(|account| {
+            let live = account.live.lock().unwrap();
+            live.account.key == key && !live.unread && !live.kept.calendars.is_empty()
+        })
+    };
+    ORDER.lock().unwrap().iter().filter(|key| !shown(key)).cloned().collect()
+}
+
+/// The accounts whose calendars are shown as they were as Glance ran last, their providers not asked since.
+pub(super) fn not_asked() -> Vec<String> {
+    let accounts = ACCOUNTS.lock().unwrap().clone();
+    let asked = |account: &Arc<Account>| {
+        let live = account.live.lock().unwrap();
+        (!live.asked).then(|| live.account.key.clone())
+    };
+    accounts.iter().filter_map(asked).collect()
+}
 
 /// The place of the account of the calendar `key` in the settings' order (none where it is no account's).
 pub fn rank(key: &str) -> Option<usize> {
@@ -1454,6 +1479,7 @@ fn run(account: Arc<Account>) {
             Err(_) => Err(Failure::Unreached),
         };
         let mut live = account.live.lock().unwrap();
+        live.asked = true;
         let settled = settle(round, tries, anew);
         anew = settled == Settled::Anew;
         next = match settled {

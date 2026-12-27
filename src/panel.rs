@@ -678,17 +678,16 @@ impl Controller {
         self.post(STICK_NOTES);
     }
 
-    /// Glance going: what is written in notes stuck on the desktop, where they are (see `widget::InPlace`), kept on the
-    /// panel's thread (or put aside), waited for a while.
-    pub fn keep_writing(&self) {
-        let sink = self.sink.load(Ordering::Acquire);
-        if sink == 0 {
-            return;
+    /// Glance going: what is written in notes stuck on the desktop, where they are (see `widget::InPlace`), is to be kept by
+    /// `until` on the panel's thread, or put aside: told on what is given back as it is (none: there is no such thread).
+    pub fn keep_writing(&self, until: Instant) -> Option<std::sync::mpsc::Receiver<()>> {
+        if self.sink.load(Ordering::Acquire) == 0 {
+            return None;
         }
         let (told, kept) = std::sync::mpsc::channel();
-        *KEPT.lock().unwrap() = Some(told);
+        *KEPT.lock().unwrap() = Some((until, told));
         self.post(KEEP_WRITING);
-        let _ = kept.recv_timeout(Duration::from_secs(5));
+        Some(kept)
     }
 
     /// The modules this machine has, in their default order.
@@ -1665,8 +1664,9 @@ impl Controller {
                 // (Alt+F4 on a note written in where it is: as Esc. Other windows of Glance's are not closed so.)
                 crate::ui::window::CLOSE_ASKED if widgets.owns(msg.hwnd) => widgets.keys_left(msg.hwnd, true),
                 KEEP_WRITING => {
-                    widgets.keep_as_glance_goes();
-                    if let Some(told) = KEPT.lock().unwrap().take() {
+                    let asked = KEPT.lock().unwrap().take();
+                    if let Some((until, told)) = asked {
+                        widgets.keep_as_glance_goes(until);
                         let _ = told.send(());
                     }
                 }
@@ -2352,7 +2352,7 @@ enum OnDesk {
 }
 
 /// Told as what is written in notes where they are has been kept, Glance going (see `Controller::keep_writing`).
-static KEPT: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> = std::sync::Mutex::new(None);
+static KEPT: std::sync::Mutex<Option<(Instant, std::sync::mpsc::Sender<()>)>> = std::sync::Mutex::new(None);
 
 /// The picker of a to-do's time put away (`asked`: by its own buttons or Esc), what it set drawn so, the pointer taken
 /// to have not yet come onto the panel (as a menu's going leaves it: see `Controller::end_menu`).

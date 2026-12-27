@@ -915,9 +915,15 @@ pub fn run() {
         .expect("a thread started");
     tray::run();
     // (What was changed last is on the disk before Glance goes, a note written in too, and what was noted last.)
-    ui::beside::keep_as_glance_goes();
-    app().controller.keep_writing();
-    todo::ends();
+    // (All by one time, each asked before any is waited for. What cannot be kept by then is put aside, by those who have it,
+    // which is waited for too: Glance gone before, it would be nowhere.)
+    let until = Instant::now() + ui::note::KEPT_WITHIN;
+    let kept = [ui::beside::keep_as_glance_goes(until), app().controller.keep_writing(until)];
+    todo::ends(until);
+    calendar::store::ends(until);
+    for kept in kept.into_iter().flatten() {
+        let _ = kept.recv_timeout((until + ui::note::ASIDE_WITHIN).saturating_duration_since(Instant::now()));
+    }
     // (The drives' names kept as they are now: read again as Glance next starts, not found again.)
     search::keep_all();
     saved_all();

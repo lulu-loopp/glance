@@ -21,7 +21,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
 use crate::calendar::meeting::Meeting;
-use crate::todo::{Day, Due, Item};
+use crate::todo::{Day, Due, Item, Standing};
 
 /// A moment as this PC's clock has it: seconds from 1970-01-01 00:00 in its own time (its time zone's, whatever it
 /// is): to-dos are written in the PC's own time, and so are compared with it.
@@ -108,13 +108,21 @@ fn calendar_of(key: &str) -> Option<&str> {
     rest.get(..length.parse::<usize>().ok()?)
 }
 
+/// Whether what is `unread` (see `Events::unread`) is, or holds, the calendar `calendar`.
+fn covers(unread: &str, calendar: &str) -> bool {
+    calendar.strip_prefix(unread).is_some_and(|rest| rest.is_empty() || rest.starts_with(':'))
+}
+
 /// The events to be told of: the occurrences of the calendars shown, from the day before today to the day after
 /// tomorrow, and the calendars not read now (their occurrences told of no more are not taken as gone, nor are those
-/// told of forgotten).
+/// told of forgotten). An account not read is named for all its calendars, whose keys begin with its own and a colon.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
 pub struct Events {
     pub comings: Vec<Coming>,
     pub unread: Vec<String>,
+    /// Those whose occurrences are as they were read last, for they cannot be read now: told of as any, and what else they have
+    /// come due by the time they are read again told of then.
+    pub was: Vec<String>,
 }
 
 /// What is kept between one look at the to-dos and events and the next, and from one run of Glance to the next: the
@@ -130,6 +138,56 @@ pub struct Kept {
     pub event_told: BTreeSet<String>,
     pub event_later: BTreeMap<String, Local>,
     pub missed_events: Vec<String>,
+    /// When the to-dos were last read as Glance looked: what came due since is told of once they are again. None: they were
+    /// whenever it looked.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub todos_read: Option<Local>,
+    /// The same of the calendars not read now, by their keys (see `Events::unread` and `was`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub events_read: BTreeMap<String, Local>,
+    /// Those of them that were not to be read at all, not even as they were read last.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub events_unread: BTreeSet<String>,
+    /// The to-dos and events looked at as they were read last, by their keys, since they were read: what of them was not told of
+    /// then is not once they are read again.
+    #[serde(skip)]
+    pub looked: BTreeSet<String>,
+    #[serde(skip)]
+    pub events_looked: BTreeSet<String>,
+}
+
+impl Kept {
+    /// Whether what is told, or is to be told later, is as it `was`, whenever Glance last looked.
+    pub fn tells_as(&self, was: &Kept) -> bool {
+        self == &Kept { last: self.last, todos_read: self.todos_read, looked: self.looked.clone(), events_looked: self.events_looked.clone(), ..was.clone() }
+    }
+}
+
+/// The to-dos as they are looked at.
+#[derive(Clone, Copy, Debug)]
+pub enum Todos<'a> {
+    /// The user has them not told of: what comes due meanwhile is not told of as missed once they are again.
+    Off,
+    /// They cannot be read now.
+    Unread,
+    /// The notes' folder is not there: its drive is taken out, or none is made yet.
+    Away,
+    Known(&'a [Item]),
+    /// As they were read last (see `Standing::Was`).
+    Was(&'a [Item]),
+}
+
+impl<'a> Todos<'a> {
+    /// As they are known (`standing`), `items` those they are then, `on` where they are to be told of.
+    pub fn of(on: bool, standing: &Standing, items: &'a [Item]) -> Todos<'a> {
+        match standing {
+            _ if !on => Todos::Off,
+            Standing::Unread => Todos::Unread,
+            Standing::Away => Todos::Away,
+            Standing::Known(_) => Todos::Known(items),
+            Standing::Was(_) => Todos::Was(items),
+        }
+    }
 }
 
 /// A to-do to be told of: by its `key`, as it is now.
@@ -182,9 +240,9 @@ struct Found<T> {
 }
 
 /// Things of one kind (`things`, each by its key, as it is told of, and itself) looked at `now`, Glance having looked
-/// last at `last`, `told` those told of, `later` those to be told of again later: each told of once, as it comes (see
+/// at them last at `last` (by their keys), `told` those told of, `later` those to be told of again later: each told of once, as it comes (see
 /// the module's words). Those told of that are not among them are gone but where `kept` keeps them.
-fn found<T: Clone>(things: Vec<(String, Timing, T)>, told: &mut BTreeSet<String>, later: &mut BTreeMap<String, Local>, kept: impl Fn(&str) -> bool, last: Local, now: Local) -> Found<T> {
+fn found<T: Clone>(things: Vec<(String, Timing, T)>, told: &mut BTreeSet<String>, later: &mut BTreeMap<String, Local>, kept: impl Fn(&str) -> bool, last: impl Fn(&str) -> Local, now: Local) -> Found<T> {
     let today = now.div_euclid(DAY);
     let mut found = Found { on_time: Vec::new(), missed: Vec::new(), gone: Vec::new(), next: None, live: BTreeMap::new() };
     let sooner = |next: &mut Option<Local>, at: Local| *next = Some(next.map_or(at, |next: Local| next.min(at)));
@@ -205,6 +263,7 @@ fn found<T: Clone>(things: Vec<(String, Timing, T)>, told: &mut BTreeSet<String>
         if told.contains(&key) {
             continue;
         }
+        let last = last(&key);
         // Its reminder's time, where it came since Glance last looked; else its own, where that is still to come then.
         let when = if timing.reminder > last {
             Some(timing.reminder)
@@ -237,29 +296,66 @@ fn found<T: Clone>(things: Vec<(String, Timing, T)>, told: &mut BTreeSet<String>
 
 /// The to-dos `items` and the events `events` looked at `now`, as `rules` tell them, `kept` as told: each to-do not
 /// done with a day, and each event, told of once, as it comes due (see the module's words). Those to be told of again
-/// later, as that comes. What is kept is changed as they are told of. None, where they are not to be read now (the
-/// to-dos' note not there, or its folder not to be reached, the calendars not read yet, or either not to be told of):
-/// nothing of them told of, and nothing of what is kept of them forgotten, those to be told of again later told of
-/// once they are read again, as they come then.
-pub fn look(items: Option<&[Item]>, events: Option<&Events>, kept: &mut Kept, now: Local, rules: Rules) -> Looked {
+/// later, as that comes. What is kept is changed as they are told of. Those not to be read now, or not to be told of (events:
+/// none): nothing of them told of, and nothing of what is kept of them forgotten, those to be told of again later told of
+/// once they are read again, as they come then. What came due while they could not be read is told of then too, as what came
+/// while Glance was not watching.
+pub fn look(todos: Todos, events: Option<&Events>, kept: &mut Kept, now: Local, rules: Rules) -> Looked {
     let today = now.div_euclid(DAY);
     // (Never looked before: what came due today, from its beginning.)
     let last = kept.last.unwrap_or(today * DAY - 1);
+    let todos_last = kept.todos_read.unwrap_or(last);
+    kept.todos_read = match todos {
+        Todos::Known(_) => Some(now),
+        Todos::Off => kept.todos_read.map(|_| now),
+        Todos::Unread | Todos::Was(_) => Some(todos_last),
+        // (Never read, there are none: the first are told of as those written while Glance watches.)
+        Todos::Away => kept.todos_read,
+    };
+    let (items, was) = match todos {
+        Todos::Known(items) => (Some(items), false),
+        Todos::Was(items) => (Some(items), true),
+        _ => (None, false),
+    };
+    let looked_at = std::mem::take(&mut kept.looked);
     let todos = items.map(|items| {
         let things = items.iter().filter(|item| !item.done).filter_map(|item| {
             let (key, due) = (key(item)?, item.due?);
             Some((key, Timing { reminder: rules.told_at(due), own: due_at(due), timed: due.time.is_some(), over: None }, item.clone()))
         });
-        found(things.collect(), &mut kept.told, &mut kept.later, |_| false, last, now)
+        found(things.collect(), &mut kept.told, &mut kept.later, |_| false, |key| if was || looked_at.contains(key) { last } else { todos_last }, now)
     });
+    kept.looked = match &todos {
+        Some(todos) if was => looked_at.into_iter().chain(todos.live.keys().cloned()).collect(),
+        Some(_) => BTreeSet::new(),
+        None => looked_at,
+    };
     let events = events.map(|events| {
         let things = events.comings.iter().filter_map(|coming| {
             let reminder = rules.event_told_at(coming)?;
             Some((coming.key.clone(), Timing { reminder, own: coming.start, timed: !coming.all_day, over: Some(coming.end) }, coming.clone()))
         });
-        let unread = |key: &str| calendar_of(key).is_some_and(|calendar| events.unread.iter().any(|unread| unread == calendar));
-        found(things.collect(), &mut kept.event_told, &mut kept.event_later, unread, last, now)
+        let unread = |key: &str| calendar_of(key).is_some_and(|calendar| events.unread.iter().any(|unread| covers(unread, calendar)));
+        let read = std::mem::take(&mut kept.events_read);
+        let read_last = |of: &dyn Fn(&str) -> bool| read.iter().filter(|(unread, _)| of(unread)).map(|(_, at)| *at).min().unwrap_or(last);
+        kept.events_read = events.unread.iter().chain(&events.was).map(|one| (one.clone(), read_last(&|was| covers(was, one) || covers(one, was)))).collect();
+        let looked_at = std::mem::take(&mut kept.events_looked);
+        let of_was = |key: &str| calendar_of(key).is_some_and(|calendar| events.was.iter().any(|was| covers(was, calendar)));
+        // (One as it was read last holds what it held as it was looked at last, and what was written here since. Not so where it was
+        // not to be read at all then: all of it is looked at for the first time.)
+        let unread_then = std::mem::take(&mut kept.events_unread);
+        kept.events_unread = events.unread.iter().cloned().collect();
+        let first = |key: &str| !of_was(key) || calendar_of(key).is_some_and(|calendar| unread_then.iter().any(|unread| covers(unread, calendar)));
+        let last = |key: &str| calendar_of(key).filter(|_| first(key) && !looked_at.contains(key)).map_or(last, |calendar| read_last(&|was| covers(was, calendar)));
+        let found = found(things.collect(), &mut kept.event_told, &mut kept.event_later, unread, last, now);
+        kept.events_looked = looked_at.iter().filter(|key| unread(key) || of_was(key)).chain(found.live.keys().filter(|key| of_was(key))).cloned().collect();
+        found
     });
+    if events.is_none() {
+        kept.events_read.clear();
+        kept.events_unread.clear();
+        kept.events_looked.clear();
+    }
     kept.last = Some(now);
     let mut looked = Looked::default();
     let tell = |(key, item): (String, Item)| Tell { key, item };
@@ -537,10 +633,11 @@ pub fn start() {
         let mut unwritten = false;
         loop {
             // (What was pressed is done once the to-dos are read: pressed as Windows started Glance for it, it came first.)
+            let known = || crate::todo::standing() != Standing::Unread;
             let asked = {
                 let waiting = ASKED.lock().unwrap();
-                let (mut waiting, _) = WAKE.wait_timeout_while(waiting, std::time::Duration::from_secs(10), |asked| asked.is_empty() || !crate::notes::read_yet()).unwrap();
-                if crate::notes::read_yet() { std::mem::take(&mut *waiting) } else { Vec::new() }
+                let (mut waiting, _) = WAKE.wait_timeout_while(waiting, std::time::Duration::from_secs(10), |asked| asked.is_empty() || !known()).unwrap();
+                if known() { std::mem::take(&mut *waiting) } else { Vec::new() }
             };
             let (on, rules, zh) = {
                 let settings = crate::app().settings.lock().unwrap();
@@ -552,10 +649,9 @@ pub fn start() {
             for asked in asked {
                 act(&asked, &mut kept, now, rules);
             }
-            // (Not before the notes are read: the to-dos would be none, and what came due meanwhile taken as written after.)
-            if crate::notes::read_yet() {
-                // (Off: what comes due meanwhile is not told of as missed once it is on again.)
-                let items: Option<Vec<Item>> = on.then(|| crate::todo::read().map(|list| list.items().into_iter().cloned().collect())).flatten();
+            {
+                let standing = crate::todo::standing();
+                let items: Vec<Item> = if let Standing::Known(list) | Standing::Was(list) = &standing { list.items().into_iter().cloned().collect() } else { Vec::new() };
                 let comings = (rules.event_lead.is_some() || rules.event_all_day).then(|| {
                     let snapshot = crate::calendar::store::snapshot();
                     let today = day_of(now);
@@ -563,9 +659,12 @@ pub fn start() {
                         let here = crate::calendar::zone::windows_zones::this_pc();
                         events = Some(((snapshot.generation, today), crate::calendar::store::comings(&snapshot, today, &*here)));
                     }
-                    &events.as_ref().unwrap().1
+                    let mut known = events.as_ref().unwrap().1.clone();
+                    known.unread.extend(crate::calendar::store::awaited(&snapshot));
+                    known.was.extend(crate::calendar::store::as_before());
+                    known
                 });
-                let looked = look(items.as_deref(), comings, &mut kept, now, rules);
+                let looked = look(Todos::of(on, &standing, &items), comings.as_ref(), &mut kept, now, rules);
                 for key in &looked.gone {
                     let _ = crate::toast::take_back(&tag(key), GROUP);
                 }
@@ -599,9 +698,7 @@ pub fn start() {
             // Written as what is told changes, and now and then for when Glance last looked; not written, tried again at
             // the next look.
             let (was, at) = &saved;
-            let told_changed = kept.told != was.told || kept.later != was.later || kept.missed != was.missed;
-            let events_changed = kept.event_told != was.event_told || kept.event_later != was.event_later || kept.missed_events != was.missed_events;
-            if kept != *was && (told_changed || events_changed || at.elapsed() >= std::time::Duration::from_secs(600)) {
+            if kept != *was && (!kept.tells_as(was) || at.elapsed() >= std::time::Duration::from_secs(600)) {
                 match keep(&folder, &kept) {
                     Ok(()) => (saved, unwritten) = ((kept.clone(), std::time::Instant::now()), false),
                     Err(error) if !unwritten => {
@@ -705,12 +802,83 @@ mod tests {
             .collect()
     }
 
+    /// What came due while the to-dos could not be read, for their note was held or its drive taken out, is told of once they
+    /// are: not while they were turned off, nor of the first written where there was no folder for them.
+    #[test]
+    fn what_comes_due_while_the_to_dos_cannot_be_read_is_told_of_once_they_can() {
+        let items = [item("回复邮件", Some((0, Some((15, 0)))))];
+        for away in [Todos::Unread, Todos::Away] {
+            let mut kept = Kept::default();
+            look(Todos::Known(&items), None, &mut kept, time(14, 0), RULES);
+            look(away, None, &mut kept, time(14, 40), RULES);
+            look(away, None, &mut kept, time(15, 10), RULES);
+            assert_eq!(told(&look(Todos::Known(&items), None, &mut kept, time(15, 20), RULES).notices), vec![vec!["回复邮件"]], "{away:?}");
+            assert!(look(Todos::Known(&items), None, &mut kept, time(15, 21), RULES).notices.is_empty());
+        }
+        // One written by another program while their note could not be read again, those read before told of meanwhile.
+        let both = [item("取快递", Some((0, Some((14, 40))))), items[0].clone()];
+        let mut kept = Kept::default();
+        look(Todos::Known(&both[..1]), None, &mut kept, time(14, 0), RULES);
+        assert_eq!(told(&look(Todos::Was(&both[..1]), None, &mut kept, time(14, 30), RULES).notices), vec![vec!["取快递"]]);
+        // (And one written here after its time meanwhile, not told of now, nor later.)
+        let late = [both[0].clone(), items[0].clone(), item("早该做", Some((0, Some((14, 35)))))];
+        look(Todos::Was(&both[..1]), None, &mut kept, time(15, 9), RULES);
+        assert!(look(Todos::Was(&[late[0].clone(), late[2].clone()]), None, &mut kept, time(15, 10), RULES).notices.is_empty());
+        assert_eq!(told(&look(Todos::Known(&late), None, &mut kept, time(15, 11), RULES).notices), vec![vec!["回复邮件"]]);
+        assert!(look(Todos::Known(&late), None, &mut kept, time(15, 12), RULES).notices.is_empty());
+        // Glance begun with them not to be read, as an earlier version kept when it looked.
+        let mut kept = Kept { last: Some(time(14, 0)), ..Kept::default() };
+        look(Todos::Unread, None, &mut kept, time(15, 10), RULES);
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(15, 20), RULES).notices.len(), 1);
+        for not in [Todos::Off, Todos::Away] {
+            let mut kept = Kept { last: Some(time(14, 0)), ..Kept::default() };
+            look(not, None, &mut kept, time(15, 10), RULES);
+            assert!(look(Todos::Known(&items), None, &mut kept, time(15, 20), RULES).notices.is_empty(), "{not:?}");
+        }
+    }
+
+    /// The same of the events of a calendar, or of all those of an account not read yet, those of the others told of as they
+    /// come.
+    #[test]
+    fn what_begins_while_a_calendar_cannot_be_read_is_told_of_once_it_can() {
+        let of = |calendar: &str, title: &str| Coming { key: event_key(calendar, title, time(14, 0)), ..coming(title, title, time(14, 0), 90, false) };
+        let (own, account) = (of("local", "Own"), of("acc-1:home", "Account's"));
+        let read = events(vec![own.clone(), account.clone()]);
+        for unread in ["acc-1", "acc-1:home"] {
+            let mut kept = Kept { last: Some(time(13, 0)), ..Kept::default() };
+            let not = Events { comings: vec![own.clone()], unread: vec![unread.into()], ..Events::default() };
+            look(Todos::Off, Some(&not), &mut kept, time(13, 30), RULES);
+            assert_eq!(told(&look(Todos::Off, Some(&not), &mut kept, time(13, 55), RULES).notices), vec![vec!["Own"]]);
+            // (Known by now, and being read.)
+            let being = Events { unread: vec!["acc-1:home".into()], ..not };
+            look(Todos::Off, Some(&being), &mut kept, time(14, 5), RULES);
+            assert_eq!(told(&look(Todos::Off, Some(&read), &mut kept, time(14, 10), RULES).notices), vec![vec!["Account's"]], "{unread}");
+            assert!(kept.events_read.is_empty() && look(Todos::Off, Some(&read), &mut kept, time(14, 11), RULES).notices.is_empty());
+        }
+        // Then as it was read last, not read anew: told of as well, by this Glance or the next, and once. (One written in it since,
+        // after its time, is not.)
+        for starts_again in [false, true] {
+            let mut kept = Kept { last: Some(time(13, 0)), ..Kept::default() };
+            let not = Events { unread: vec!["acc-1".into()], ..Events::default() };
+            look(Todos::Off, Some(&not), &mut kept, time(13, 40), RULES);
+            look(Todos::Off, Some(&not), &mut kept, time(14, 4), RULES);
+            if starts_again {
+                kept = serde_json::from_str(&serde_json::to_string(&kept).unwrap()).unwrap();
+            }
+            let was = Events { was: vec!["acc-1:home".into()], ..events(vec![account.clone()]) };
+            assert_eq!(told(&look(Todos::Off, Some(&was), &mut kept, time(14, 5), RULES).notices), vec![vec!["Account's"]]);
+            let more = Events { was: was.was.clone(), ..events(vec![account.clone(), Coming { start: time(13, 59), ..of("acc-1:home", "Since") }]) };
+            assert!(look(Todos::Off, Some(&more), &mut kept, time(14, 6), RULES).notices.is_empty());
+            assert!(look(Todos::Off, Some(&events(more.comings)), &mut kept, time(14, 7), RULES).notices.is_empty() && kept.events_unread.is_empty());
+        }
+    }
+
     /// Looked at every ten seconds from `from` to `to`, as Glance looks: what was told, and when.
     fn watched(items: &[Item], kept: &mut Kept, from: Local, to: Local) -> Vec<(Local, Vec<Vec<String>>)> {
         let mut shown = Vec::new();
         let mut now = from;
         while now <= to {
-            let looked = look(Some(items), None, kept, now, RULES);
+            let looked = look(Todos::Known(items), None, kept, now, RULES);
             if !looked.notices.is_empty() {
                 shown.push((now, told(&looked.notices).into_iter().map(|names| names.into_iter().map(String::from).collect()).collect()));
             }
@@ -728,17 +896,17 @@ mod tests {
         // As the settings have it: 30 minutes before, and at 07:00.
         let mut kept = Kept { last: Some(time(6, 0)), ..Kept::default() };
         let rules = Rules { lead: 30, day_at: (7, 0), ..RULES };
-        assert_eq!(look(Some(&items), None, &mut kept, time(7, 0), rules).notices.len(), 1);
-        assert_eq!(look(Some(&items), None, &mut kept, time(14, 30), rules).notices.len(), 1);
-        assert_eq!(look(Some(&items), None, &mut kept, time(14, 31), rules).notices.len(), 0);
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(7, 0), rules).notices.len(), 1);
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(14, 30), rules).notices.len(), 1);
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(14, 31), rules).notices.len(), 0);
     }
 
     #[test]
     fn the_next_look_is_when_the_soonest_comes_due() {
         let items = [item("a", Some((0, Some((15, 0))))), item("b", Some((1, None)))];
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
-        assert_eq!(look(Some(&items), None, &mut kept, time(8, 0), RULES).next, Some(time(14, 50)));
-        assert_eq!(look(Some(&items), None, &mut kept, time(14, 50), RULES).next, Some(at(day().plus(1), (9, 0))));
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(8, 0), RULES).next, Some(time(14, 50)));
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(14, 50), RULES).next, Some(at(day().plus(1), (9, 0))));
     }
 
     #[test]
@@ -752,17 +920,17 @@ mod tests {
         ];
         // Asleep from 13:00 to 16:42.
         let mut kept = Kept { last: Some(time(13, 0)), told: ["交水电费 @2026-11-21".to_string()].into(), ..Kept::default() };
-        let looked = look(Some(&items), None, &mut kept, time(16, 42), RULES);
+        let looked = look(Todos::Known(&items), None, &mut kept, time(16, 42), RULES);
         assert_eq!(told(&looked.notices), vec![vec!["整理周报", "预约体检"]]);
         assert_eq!(says(&looked.notices[0], time(16, 42), true), ("今天有 2 项待办已过时间".into(), "整理周报、预约体检".into()));
         // Not again.
-        assert!(look(Some(&items), None, &mut kept, time(16, 43), RULES).notices.is_empty());
+        assert!(look(Todos::Known(&items), None, &mut kept, time(16, 43), RULES).notices.is_empty());
         // Glance first run this morning: what came due today, and not what came due yesterday.
         let mut first = Kept::default();
-        assert_eq!(told(&look(Some(&items), None, &mut first, time(10, 0), RULES).notices), vec![vec!["交水电费"]]);
+        assert_eq!(told(&look(Todos::Known(&items), None, &mut first, time(10, 0), RULES).notices), vec![vec!["交水电费"]]);
         // One alone missed: told of alone, as it is.
         let mut kept = Kept { last: Some(time(14, 0)), told: ["整理周报 @2026-11-21 14:00".to_string(), "交水电费 @2026-11-21".to_string()].into(), ..Kept::default() };
-        let looked = look(Some(&items), None, &mut kept, time(16, 25), RULES);
+        let looked = look(Todos::Known(&items), None, &mut kept, time(16, 25), RULES);
         assert_eq!(told(&looked.notices), vec![vec!["预约体检"]]);
         assert_eq!(says(&looked.notices[0], time(16, 25), true), ("预约体检".into(), "今天 16:30 · 还有 5 分钟".into()));
     }
@@ -771,43 +939,43 @@ mod tests {
     fn the_notification_of_those_missed_together_tells_of_those_left_as_they_are_done() {
         let mut items = vec![item("整理周报", Some((0, Some((14, 0))))), item("预约体检", Some((0, Some((15, 0))))), item("交水电费", Some((0, None)))];
         let mut kept = Kept { last: Some(time(13, 0)), told: ["交水电费 @2026-11-21".to_string()].into(), ..Kept::default() };
-        assert_eq!(told(&look(Some(&items), None, &mut kept, time(16, 0), RULES).notices), vec![vec!["整理周报", "预约体检"]]);
-        assert_eq!(look(Some(&items), None, &mut kept, time(16, 1), RULES).missed_left, None);
+        assert_eq!(told(&look(Todos::Known(&items), None, &mut kept, time(16, 0), RULES).notices), vec![vec!["整理周报", "预约体检"]]);
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(16, 1), RULES).missed_left, None);
         // One ticked: of the other alone. Both: taken back. Then nothing more.
         items[0].done = true;
-        let left = look(Some(&items), None, &mut kept, time(16, 2), RULES).missed_left.unwrap().0;
+        let left = look(Todos::Known(&items), None, &mut kept, time(16, 2), RULES).missed_left.unwrap().0;
         assert_eq!(left.iter().map(|tell| tell.item.text.as_str()).collect::<Vec<_>>(), vec!["预约体检"]);
         items[1].due = Some(Due { day: day(), time: Some((18, 0)) });
-        assert_eq!(look(Some(&items), None, &mut kept, time(16, 3), RULES).missed_left, Some((Vec::new(), Vec::new())));
-        assert_eq!(look(Some(&items), None, &mut kept, time(16, 4), RULES).missed_left, None);
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(16, 3), RULES).missed_left, Some((Vec::new(), Vec::new())));
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(16, 4), RULES).missed_left, None);
         // (Another ticked, not among them: nothing to change in it.)
         let mut kept = Kept { last: Some(time(13, 0)), ..Kept::default() };
-        look(Some(&items[1..]), None, &mut kept, time(16, 0), RULES);
+        look(Todos::Known(&items[1..]), None, &mut kept, time(16, 0), RULES);
         items[2].done = true;
-        assert_eq!(look(Some(&items[1..]), None, &mut kept, time(16, 1), RULES).missed_left, None);
+        assert_eq!(look(Todos::Known(&items[1..]), None, &mut kept, time(16, 1), RULES).missed_left, None);
     }
 
     #[test]
     fn nothing_is_forgotten_while_the_to_dos_are_not_to_be_read() {
         let items = [item("回复邮件", Some((0, Some((15, 0))))), item("交水电费", Some((0, None)))];
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
-        assert_eq!(look(Some(&items), None, &mut kept, time(9, 0), RULES).notices.len(), 1);
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(9, 0), RULES).notices.len(), 1);
         tell_later(&mut kept, &key(&items[1]).unwrap(), &items[1], Later::Minutes(60), time(9, 0), RULES);
         // The notes' drive taken out from 9:30 to 11:00: nothing told, nothing forgotten.
         let was = kept.clone();
         for now in [time(9, 30), time(10, 0), time(10, 30)] {
-            assert_eq!(look(None, None, &mut kept, now, RULES), Looked::default());
+            assert_eq!(look(Todos::Unread, None, &mut kept, now, RULES), Looked::default());
         }
         assert_eq!((&kept.told, &kept.later), (&was.told, &was.later));
         // Back: what was to be told again told then, and the other at its time.
-        assert_eq!(told(&look(Some(&items), None, &mut kept, time(11, 0), RULES).notices), vec![vec!["交水电费"]]);
-        assert_eq!(told(&look(Some(&items), None, &mut kept, time(14, 50), RULES).notices), vec![vec!["回复邮件"]]);
+        assert_eq!(told(&look(Todos::Known(&items), None, &mut kept, time(11, 0), RULES).notices), vec![vec!["交水电费"]]);
+        assert_eq!(told(&look(Todos::Known(&items), None, &mut kept, time(14, 50), RULES).notices), vec![vec!["回复邮件"]]);
     }
 
     #[test]
     fn a_to_do_written_after_its_reminder_is_told_of_at_its_own_time_and_one_written_after_that_not_at_all() {
         let mut kept = Kept { last: Some(time(14, 0)), ..Kept::default() };
-        assert!(look(Some(&[]), None, &mut kept, time(14, 55), RULES).notices.is_empty());
+        assert!(look(Todos::Known(&[]), None, &mut kept, time(14, 55), RULES).notices.is_empty());
         // Written at 14:55, due at 15:00: its reminder (14:50) gone by, it is told of at 15:00.
         let soon = [item("开会", Some((0, Some((15, 0))))), item("早就过了", Some((0, Some((11, 0))))), item("今天全天", Some((0, None)))];
         let shown = watched(&soon, &mut kept, time(14, 55) + 10, time(16, 0));
@@ -819,18 +987,18 @@ mod tests {
     fn a_to_do_changed_is_told_of_at_its_new_time_and_its_notification_taken_back() {
         let mut items = vec![item("回复邮件", Some((0, Some((15, 0)))))];
         let mut kept = Kept { last: Some(time(14, 0)), ..Kept::default() };
-        assert_eq!(look(Some(&items), None, &mut kept, time(14, 50), RULES).notices.len(), 1);
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(14, 50), RULES).notices.len(), 1);
         // Moved to 17:00: the old one's notification taken back, the new told of at 16:50.
         items[0].due = Some(Due { day: day(), time: Some((17, 0)) });
-        let looked = look(Some(&items), None, &mut kept, time(14, 51), RULES);
+        let looked = look(Todos::Known(&items), None, &mut kept, time(14, 51), RULES);
         assert_eq!(looked.gone, vec!["回复邮件 @2026-11-21 15:00".to_string()]);
         assert_eq!(looked.next, Some(time(16, 50)));
-        assert_eq!(look(Some(&items), None, &mut kept, time(16, 50), RULES).notices.len(), 1);
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(16, 50), RULES).notices.len(), 1);
         // Ticked: taken back. Unticked, its reminder's time gone by: told of at its own.
         items[0].done = true;
-        assert_eq!(look(Some(&items), None, &mut kept, time(16, 51), RULES).gone, vec!["回复邮件 @2026-11-21 17:00".to_string()]);
+        assert_eq!(look(Todos::Known(&items), None, &mut kept, time(16, 51), RULES).gone, vec!["回复邮件 @2026-11-21 17:00".to_string()]);
         items[0].done = false;
-        let looked = look(Some(&items), None, &mut kept, time(16, 52), RULES);
+        let looked = look(Todos::Known(&items), None, &mut kept, time(16, 52), RULES);
         assert_eq!((looked.notices.len(), looked.next), (0, Some(time(17, 0))));
     }
 
@@ -842,8 +1010,8 @@ mod tests {
         let items = [item("交水电费", Some((0, None)))];
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
         let earlier = Rules { day_at: (8, 0), ..RULES };
-        assert!(look(Some(&items), None, &mut kept, time(8, 30), RULES).notices.is_empty());
-        assert!(look(Some(&items), None, &mut kept, time(8, 31), earlier).notices.is_empty());
+        assert!(look(Todos::Known(&items), None, &mut kept, time(8, 30), RULES).notices.is_empty());
+        assert!(look(Todos::Known(&items), None, &mut kept, time(8, 31), earlier).notices.is_empty());
         let shown = watched(&items, &mut kept, time(8, 32), time(10, 0));
         assert_eq!(shown, vec![(time(9, 0), vec![vec!["交水电费".to_string()]])]);
     }
@@ -869,6 +1037,19 @@ mod tests {
         assert_eq!(Later::named("x"), None);
     }
 
+    /// Behind for a while (a clock set back, or gone by summer time), the clock is gone by as it is: what is still to come
+    /// then is told of as it comes, and what was told of is not again.
+    #[test]
+    fn a_clock_behind_when_glance_last_looked_tells_what_is_to_come() {
+        let items = [item("早的", Some((0, Some((9, 0))))), item("晚的", Some((0, Some((11, 0)))))];
+        // Last looked at 12:00, by a clock now at 8:00.
+        let mut kept = Kept { last: Some(time(12, 0)), told: ["早的 @2026-11-21 09:00".to_string()].into(), ..Kept::default() };
+        let shown = watched(&items, &mut kept, time(8, 0), time(12, 0));
+        assert_eq!(shown, vec![(time(10, 50), vec![vec!["晚的".to_string()]])]);
+    }
+
+    /// The clock set while Glance runs: hours ahead as it began, it told what was not due, which is told again as it comes,
+    /// and what was put off is told as long after as was asked. Set by a moment, nothing is told twice.
     #[test]
     fn kept_reads_back_as_written() {
         let kept = Kept { told: ["a @2026-11-21".into()].into(), later: [("b @2026-11-21 15:00".into(), time(15, 10))].into(), last: Some(time(14, 0)), missed: vec!["c @2026-11-21".into()], event_told: ["5:localx@1".into()].into(), ..Kept::default() };
@@ -897,45 +1078,45 @@ mod tests {
     }
 
     fn events(comings: Vec<Coming>) -> Events {
-        Events { comings, unread: Vec::new() }
+        Events { comings, ..Events::default() }
     }
 
     #[test]
     fn an_event_is_told_of_so_many_minutes_before_it_begins_and_again_where_it_is_moved() {
         let review = coming("r", "Review", time(14, 0), 60, false);
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
-        let looked = look(None, Some(&events(vec![review.clone()])), &mut kept, time(13, 50), RULES);
+        let looked = look(Todos::Unread, Some(&events(vec![review.clone()])), &mut kept, time(13, 50), RULES);
         assert!(looked.notices.is_empty());
         assert_eq!(looked.next, Some(time(13, 55)));
-        assert_eq!(told(&look(None, Some(&events(vec![review.clone()])), &mut kept, time(13, 55), RULES).notices), vec![vec!["Review"]]);
-        assert!(look(None, Some(&events(vec![review.clone()])), &mut kept, time(13, 56), RULES).notices.is_empty());
+        assert_eq!(told(&look(Todos::Unread, Some(&events(vec![review.clone()])), &mut kept, time(13, 55), RULES).notices), vec![vec!["Review"]]);
+        assert!(look(Todos::Unread, Some(&events(vec![review.clone()])), &mut kept, time(13, 56), RULES).notices.is_empty());
         // Moved to 16:00: the one told of taken back, the new one told of 5 minutes before it.
         let moved = coming("r", "Review", time(16, 0), 60, false);
-        let looked = look(None, Some(&events(vec![moved.clone()])), &mut kept, time(14, 0), RULES);
+        let looked = look(Todos::Unread, Some(&events(vec![moved.clone()])), &mut kept, time(14, 0), RULES);
         assert_eq!(looked.gone_events, vec![review.key.clone()]);
         assert_eq!(looked.next, Some(time(15, 55)));
-        assert_eq!(told(&look(None, Some(&events(vec![moved])), &mut kept, time(15, 55), RULES).notices), vec![vec!["Review"]]);
+        assert_eq!(told(&look(Todos::Unread, Some(&events(vec![moved])), &mut kept, time(15, 55), RULES).notices), vec![vec!["Review"]]);
         // As it begins, where that is asked. Not at all, where none is.
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
         let at_start = Rules { event_lead: Some(0), ..RULES };
-        assert!(look(None, Some(&events(vec![review.clone()])), &mut kept, time(13, 59), at_start).notices.is_empty());
-        assert_eq!(look(None, Some(&events(vec![review.clone()])), &mut kept, time(14, 0), at_start).notices.len(), 1);
+        assert!(look(Todos::Unread, Some(&events(vec![review.clone()])), &mut kept, time(13, 59), at_start).notices.is_empty());
+        assert_eq!(look(Todos::Unread, Some(&events(vec![review.clone()])), &mut kept, time(14, 0), at_start).notices.len(), 1);
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
         let never = Rules { event_lead: None, ..RULES };
-        assert_eq!(look(None, Some(&events(vec![review])), &mut kept, time(13, 55), never), Looked::default());
+        assert_eq!(look(Todos::Unread, Some(&events(vec![review])), &mut kept, time(13, 55), never), Looked::default());
     }
 
     #[test]
     fn an_event_of_whole_days_is_told_of_on_its_first_day_only_where_those_are_told_of() {
         let trip = coming("t", "Trip", at(day(), (0, 0)), 3, true);
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
-        assert!(look(None, Some(&events(vec![trip.clone()])), &mut kept, time(9, 0), RULES).notices.is_empty());
+        assert!(look(Todos::Unread, Some(&events(vec![trip.clone()])), &mut kept, time(9, 0), RULES).notices.is_empty());
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
         let all_day = Rules { event_all_day: true, ..RULES };
-        assert!(look(None, Some(&events(vec![trip.clone()])), &mut kept, time(8, 59), all_day).notices.is_empty());
-        assert_eq!(told(&look(None, Some(&events(vec![trip.clone()])), &mut kept, time(9, 0), all_day).notices), vec![vec!["Trip"]]);
+        assert!(look(Todos::Unread, Some(&events(vec![trip.clone()])), &mut kept, time(8, 59), all_day).notices.is_empty());
+        assert_eq!(told(&look(Todos::Unread, Some(&events(vec![trip.clone()])), &mut kept, time(9, 0), all_day).notices), vec![vec!["Trip"]]);
         // Its next days: not again.
-        assert!(look(None, Some(&events(vec![trip])), &mut kept, at(day().plus(1), (9, 0)), all_day).notices.is_empty());
+        assert!(look(Todos::Unread, Some(&events(vec![trip])), &mut kept, at(day().plus(1), (9, 0)), all_day).notices.is_empty());
     }
 
     #[test]
@@ -944,46 +1125,46 @@ mod tests {
         let comings = vec![coming("m", "Review", time(14, 0), 60, false), coming("o", "Standup", time(10, 0), 15, false)];
         // Glance not watching from 8:00: at 14:10, the review going on and the to-do told of together, the standup over.
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
-        let looked = look(Some(&items), Some(&events(comings.clone())), &mut kept, time(14, 10), RULES);
+        let looked = look(Todos::Known(&items), Some(&events(comings.clone())), &mut kept, time(14, 10), RULES);
         assert_eq!(told(&looked.notices), vec![vec!["交水电费", "Review"]]);
         assert!(matches!(&looked.notices[0], Notice::Missed(tells, comings) if tells.len() == 1 && comings.len() == 1));
         assert_eq!(says(&looked.notices[0], time(14, 10), true).0, "错过了 2 项提醒");
         // The review moved away: of the to-do alone.
-        let left = look(Some(&items), Some(&events(comings[1..].to_vec())), &mut kept, time(14, 11), RULES).missed_left.unwrap();
+        let left = look(Todos::Known(&items), Some(&events(comings[1..].to_vec())), &mut kept, time(14, 11), RULES).missed_left.unwrap();
         assert_eq!((left.0.len(), left.1.len()), (1, 0));
         // The review alone missed: its own notification, which joins it.
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
-        let looked = look(None, Some(&events(comings.clone())), &mut kept, time(14, 10), RULES);
+        let looked = look(Todos::Unread, Some(&events(comings.clone())), &mut kept, time(14, 10), RULES);
         assert_eq!(looked.notices, vec![Notice::Event(comings[0].clone())]);
         assert_eq!(says(&looked.notices[0], time(14, 10), true).1, "已开始");
         // Over by 15:00: not told of at all.
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
-        assert!(look(None, Some(&events(comings)), &mut kept, time(15, 0), RULES).notices.is_empty());
+        assert!(look(Todos::Unread, Some(&events(comings)), &mut kept, time(15, 0), RULES).notices.is_empty());
     }
 
     #[test]
     fn a_calendar_not_read_keeps_what_was_told_of_it() {
         let review = coming("r", "Review", time(14, 0), 60, false);
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
-        look(None, Some(&events(vec![review.clone()])), &mut kept, time(13, 55), RULES);
+        look(Todos::Unread, Some(&events(vec![review.clone()])), &mut kept, time(13, 55), RULES);
         assert!(kept.event_told.contains(&review.key));
-        let unread = Events { comings: Vec::new(), unread: vec!["local".into()] };
-        assert!(look(None, Some(&unread), &mut kept, time(13, 56), RULES).gone_events.is_empty());
-        assert!(look(None, None, &mut kept, time(13, 57), RULES).gone_events.is_empty());
+        let unread = Events { unread: vec!["local".into()], ..Events::default() };
+        assert!(look(Todos::Unread, Some(&unread), &mut kept, time(13, 56), RULES).gone_events.is_empty());
+        assert!(look(Todos::Unread, None, &mut kept, time(13, 57), RULES).gone_events.is_empty());
         assert!(kept.event_told.contains(&review.key));
         // Read again without it: gone.
-        assert_eq!(look(None, Some(&events(Vec::new())), &mut kept, time(13, 58), RULES).gone_events, vec![review.key]);
+        assert_eq!(look(Todos::Unread, Some(&events(Vec::new())), &mut kept, time(13, 58), RULES).gone_events, vec![review.key]);
     }
 
     #[test]
     fn an_event_is_told_of_again_later_as_asked() {
         let review = coming("r", "Review", time(14, 0), 60, false);
         let mut kept = Kept { last: Some(time(8, 0)), ..Kept::default() };
-        look(None, Some(&events(vec![review.clone()])), &mut kept, time(13, 55), RULES);
+        look(Todos::Unread, Some(&events(vec![review.clone()])), &mut kept, time(13, 55), RULES);
         tell_event_later(&mut kept, &review.key, EVENT_LATER, time(13, 56));
-        let looked = look(None, Some(&events(vec![review.clone()])), &mut kept, time(14, 0), RULES);
+        let looked = look(Todos::Unread, Some(&events(vec![review.clone()])), &mut kept, time(14, 0), RULES);
         assert_eq!(looked.next, Some(time(14, 6)));
-        assert_eq!(told(&look(None, Some(&events(vec![review])), &mut kept, time(14, 6), RULES).notices), vec![vec!["Review"]]);
+        assert_eq!(told(&look(Todos::Unread, Some(&events(vec![review])), &mut kept, time(14, 6), RULES).notices), vec![vec!["Review"]]);
     }
 
     #[test]
@@ -991,6 +1172,37 @@ mod tests {
         assert_ne!(event_key("ab", "c", 1), event_key("a", "bc", 1));
         assert_ne!(event_key("a", "b@1", 2), event_key("a", "b", 1));
         assert_eq!(calendar_of(&event_key("google:x@y.com", "u", 5)), Some("google:x@y.com"));
+    }
+
+    /// A calendar as it was read last (its account not to be reached, its file held): its events are told of, and those it had
+    /// more once it is read again, each once.
+    #[test]
+    fn what_a_calendar_had_more_while_it_could_not_be_read_is_told_of_then() {
+        let own = |uid: &str, title: &str, start| Coming { key: event_key("local", uid, start), ..coming(uid, title, start, 60, false) };
+        let (known, more) = (own("a", "Known", time(14, 30)), own("b", "More", time(15, 0)));
+        let mut kept = Kept::default();
+        look(Todos::Off, Some(&events(vec![known.clone()])), &mut kept, time(14, 0), RULES);
+        let was = Events { was: vec!["local".into()], ..events(vec![known.clone()]) };
+        assert_eq!(told(&look(Todos::Off, Some(&was), &mut kept, time(14, 25), RULES).notices), vec![vec!["Known"]]);
+        assert!(look(Todos::Off, Some(&was), &mut kept, time(15, 4), RULES).notices.is_empty());
+        let read = events(vec![known, more]);
+        assert_eq!(told(&look(Todos::Off, Some(&read), &mut kept, time(15, 5), RULES).notices), vec![vec!["More"]]);
+        assert!(look(Todos::Off, Some(&read), &mut kept, time(15, 6), RULES).notices.is_empty() && kept.events_read.is_empty() && kept.events_looked.is_empty());
+    }
+
+    #[test]
+    fn what_an_event_s_notification_says() {
+        let mut review = coming("r", "Review", time(14, 0), 60, false);
+        assert_eq!(says(&Notice::Event(review.clone()), time(13, 55), true), ("14:00 Review".into(), "5 分钟后开始".into()));
+        review.place = "体育馆 2 号场".into();
+        assert_eq!(says(&Notice::Event(review.clone()), time(12, 30), true).1, "1 小时 30 分钟后开始 · 体育馆 2 号场");
+        review.meeting = crate::calendar::meeting::meeting_of("https://meeting.tencent.com/dm/abc123");
+        assert_eq!(says(&Notice::Event(review.clone()), time(13, 55), true).1, "5 分钟后开始 · 腾讯会议");
+        assert_eq!(says(&Notice::Event(review.clone()), time(14, 0), false), ("14:00 Review".into(), "Starting now · Tencent Meeting".into()));
+        let trip = coming("t", "", at(day(), (0, 0)), 2, true);
+        assert_eq!(says(&Notice::Event(trip.clone()), time(9, 0), true), ("（无标题）".into(), "全天".into()));
+        let missed = Notice::Missed(Vec::new(), vec![review, trip]);
+        assert_eq!(says(&missed, time(14, 10), true), ("错过了 2 项日程的提醒".into(), "14:00 Review、（无标题）".into()));
     }
 
     /// Each notification's XML read as Windows reads it, its buttons as asked: a meeting joined by its link first, an
@@ -1027,20 +1239,5 @@ mod tests {
         assert_eq!(read(&Notice::Missed(Vec::new(), vec![review.clone(), review.clone()])).1[0], ("打开日历".into(), "day:2026-11-21".into(), "foreground".into()));
         assert_eq!(read(&Notice::Missed(vec![todo.clone()], vec![review])).1[0], ("打开工作台".into(), "open:".into(), "foreground".into()));
         assert_eq!(read(&Notice::One(todo)).1.len(), 2);
-    }
-
-    #[test]
-    fn what_an_event_s_notification_says() {
-        let mut review = coming("r", "Review", time(14, 0), 60, false);
-        assert_eq!(says(&Notice::Event(review.clone()), time(13, 55), true), ("14:00 Review".into(), "5 分钟后开始".into()));
-        review.place = "体育馆 2 号场".into();
-        assert_eq!(says(&Notice::Event(review.clone()), time(12, 30), true).1, "1 小时 30 分钟后开始 · 体育馆 2 号场");
-        review.meeting = crate::calendar::meeting::meeting_of("https://meeting.tencent.com/dm/abc123");
-        assert_eq!(says(&Notice::Event(review.clone()), time(13, 55), true).1, "5 分钟后开始 · 腾讯会议");
-        assert_eq!(says(&Notice::Event(review.clone()), time(14, 0), false), ("14:00 Review".into(), "Starting now · Tencent Meeting".into()));
-        let trip = coming("t", "", at(day(), (0, 0)), 2, true);
-        assert_eq!(says(&Notice::Event(trip.clone()), time(9, 0), true), ("（无标题）".into(), "全天".into()));
-        let missed = Notice::Missed(Vec::new(), vec![review, trip]);
-        assert_eq!(says(&missed, time(14, 10), true), ("错过了 2 项日程的提醒".into(), "14:00 Review、（无标题）".into()));
     }
 }

@@ -99,6 +99,41 @@ pub struct Folder {
     pub apart: &'static str,
 }
 
+/// `text`, of the file `name`, which could not be kept where it is, put in the folder `aside` by a name of its own, never
+/// over another: where, and how that went.
+pub fn put_aside(aside: &Path, name: &str, text: &str) -> (PathBuf, std::io::Result<()>) {
+    use std::io::Write;
+    let (stem, extension) = name.rsplit_once('.').unwrap_or((name, "md"));
+    let now = crate::station::now_ms();
+    let mut more = 1;
+    loop {
+        let path = aside.join(if more == 1 { format!("{stem} {now}.{extension}") } else { format!("{stem} {now} {more}.{extension}") });
+        let put = std::fs::create_dir_all(aside).and_then(|()| std::fs::File::create_new(&path)).and_then(|mut file| file.write_all(text.as_bytes()).and_then(|()| file.sync_all()));
+        match put {
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => more += 1,
+            put => return (path, put),
+        }
+    }
+}
+
+/// What was read of the folder.
+#[derive(Clone, Default, PartialEq, Debug)]
+pub struct Found {
+    /// The notes in it, the last written first. One that cannot be read now (another program holds it) is as it was read last.
+    pub notes: Vec<Note>,
+    /// The files in it that could not be read, those never read before among them, which no note is shown for.
+    pub unread: Vec<String>,
+    /// Whether the folder is there. None: it cannot be told now, and its notes are those read last.
+    pub there: Option<bool>,
+}
+
+impl Found {
+    /// Whether all that is there was read: else it is to be read again in a moment, for nothing tells of a file let go of.
+    pub fn is_whole(&self) -> bool {
+        self.there.is_some() && self.unread.is_empty()
+    }
+}
+
 /// How much of a note's name is in that of a file of Glance's own beside it, at most (UTF-16 units: see `Folder::hidden_of`).
 const NAME_MOST: usize = 210;
 
@@ -148,35 +183,38 @@ impl Folder {
     /// The notes in it, the last written first.
     #[cfg(test)]
     pub fn notes(&self) -> Vec<Note> {
-        self.all(&[]).0
+        self.found(&[]).notes
     }
 
-    /// The notes in it, the last written first, and whether one of them (or the folder) is there and could not be read now:
-    /// it is as it was among those `before`, or, not there, left out, and the folder is to be read again in a moment.
-    pub fn all(&self, before: &[Note]) -> (Vec<Note>, bool) {
+    /// What is in it now, `last` its notes as they were read last.
+    pub fn found(&self, last: &[Note]) -> Found {
+        let listed = match std::fs::read_dir(&self.path).and_then(|entries| entries.collect::<std::io::Result<Vec<_>>>()) {
+            Err(error) if matches!(error.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => return Found { there: Some(false), ..Found::default() },
+            Err(_) => return Found { notes: last.to_vec(), ..Found::default() },
+            Ok(listed) => listed,
+        };
         let kept = self.kept();
-        let unread = std::cell::Cell::new(false);
-        let mut notes: Vec<Note> = std::fs::read_dir(&self.path)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter(|entry| entry.path().extension().is_some_and(|extension| extension.eq_ignore_ascii_case("md")) && entry.file_type().is_ok_and(|kind| kind.is_file()))
-            .filter_map(|entry| {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                let (text, stamp) = match self.read(&name) {
-                    Ok(read) => read,
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-                    Err(_) => {
-                        unread.set(true);
-                        return before.iter().find(|note| note.name == name).cloned();
-                    }
-                };
-                let colour = kept.colours.get(&name).copied().unwrap_or_default();
-                Some(Note { name, text, colour, stamp })
-            })
-            .collect();
-        notes.sort_by(|a, b| b.stamp.written_ms.cmp(&a.stamp.written_ms).then_with(|| a.name.cmp(&b.name)));
-        (notes, unread.get())
+        let mut found = Found { there: Some(true), ..Found::default() };
+        for entry in listed {
+            if !entry.path().extension().is_some_and(|extension| extension.eq_ignore_ascii_case("md")) || !entry.file_type().is_ok_and(|kind| kind.is_file()) {
+                continue;
+            }
+            let name = entry.file_name().to_string_lossy().into_owned();
+            match self.read(&name) {
+                Ok((text, stamp)) => {
+                    let colour = kept.colours.get(&name).copied().unwrap_or_default();
+                    found.notes.push(Note { name, text, colour, stamp });
+                }
+                // (Gone since it was listed.)
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(_) => {
+                    found.notes.extend(last.iter().find(|note| note.name == name).cloned());
+                    found.unread.push(name);
+                }
+            }
+        }
+        found.notes.sort_by(|a, b| b.stamp.written_ms.cmp(&a.stamp.written_ms).then_with(|| a.name.cmp(&b.name)));
+        found
     }
 
     /// The note `name`'s words and its file as it is now.
@@ -808,13 +846,13 @@ mod tests {
         assert_eq!((folder.read("待办.md").unwrap().0.as_str(), folder.read("b.md").unwrap().0.as_str()), ("- [ ] one", "b"));
 
         let held = std::fs::File::options().read(true).share_mode(0).open(folder.path.join("待办.md")).unwrap();
-        let (now, unread) = folder.all(&notes);
-        assert!(unread && now.len() == 2 && now.iter().any(|note| note.text == "- [ ] one"));
+        let now = folder.found(&notes);
+        assert!(!now.is_whole() && now.unread == ["待办.md"] && now.notes.len() == 2 && now.notes.iter().any(|note| note.text == "- [ ] one"));
         let stamp = notes.iter().find(|note| note.name == "待办.md").unwrap().stamp;
         assert!(folder.write("待办.md", "- [ ] two", Some(stamp)).is_err());
         drop(held);
         assert!(matches!(folder.write("待办.md", "- [ ] two", Some(stamp)).unwrap(), Written::Done(_)));
-        assert!(!folder.all(&notes).1 && folder.notes().len() == 2);
+        assert!(folder.found(&notes).is_whole() && folder.notes().len() == 2);
         let _ = std::fs::remove_dir_all(&folder.path);
     }
 

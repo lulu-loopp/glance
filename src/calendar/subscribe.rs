@@ -464,6 +464,11 @@ struct Shown {
     next: SystemTime,
 }
 
+/// The calendars subscribed to, by their keys.
+pub(super) fn followed() -> Vec<String> {
+    FOLLOWED.lock().unwrap().subscriptions.iter().map(|subscription| subscription.key.clone()).collect()
+}
+
 /// Reads the calendars subscribed to on a thread of its own, `told` after each change to what is shown.
 pub fn start(told: impl Fn() + Send + 'static) {
     let _ = std::thread::Builder::new().name("glance: calendar subscriptions".into()).spawn(move || {

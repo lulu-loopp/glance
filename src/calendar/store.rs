@@ -316,6 +316,12 @@ struct Own {
     /// Whether that file holds some still that are written: nothing more is written in the calendar's till it is let go of, by
     /// which one taken away from the calendar since is known not to be put back.
     back_over: bool,
+    /// Whether what waits is being written.
+    writing: bool,
+    /// Whether the calendar's file was read since Glance started, and whether it could not be as last looked at (see
+    /// `Local::known`, `held`).
+    known: bool,
+    held: bool,
 }
 
 /// Where the events put back are kept meanwhile.
@@ -371,12 +377,12 @@ fn again(text: &str) -> Edit {
     let events: Vec<Component> = crate::calendar::ics::read(text.as_bytes()).into_iter().flatten().filter(|c| c.name == "VEVENT").collect();
     Arc::new(move |calendar: &mut Component| {
         if events.first().and_then(|event| event.text("UID")).is_some_and(|uid| of_uid(calendar, &uid).is_empty()) {
-            calendar.components.extend(events.iter().cloned());
+            events.iter().for_each(|event| edit::add(calendar, event.clone()));
         }
     })
 }
 
-static OWN: Mutex<Own> = Mutex::new(Own { local: None, shown: Component { name: String::new(), properties: Vec::new(), components: Vec::new() }, waiting: Vec::new(), apart: None, back: Vec::new(), back_unread: true, back_over: false });
+static OWN: Mutex<Own> = Mutex::new(Own { local: None, shown: Component { name: String::new(), properties: Vec::new(), components: Vec::new() }, waiting: Vec::new(), apart: None, back: Vec::new(), back_unread: true, back_over: false, writing: false, known: false, held: false });
 static WRITE: Condvar = Condvar::new();
 
 fn local_name() -> &'static str {
@@ -651,7 +657,8 @@ fn iana(_: &str) -> Option<String> {
 }
 
 /// The event `uid` of the calendar `from` moved whole to the calendar `to` (see `movable`): shown at once, written
-/// after. What it is known by there (made anew, a UID of its own), none where it may not be moved.
+/// after. What it is known by there (made anew, a UID of its own), none where it may not be moved. Moved to this PC's, it is
+/// taken away from where it is only once it is kept on the disk: where it cannot be, it is not moved.
 pub fn move_to(from: &str, uid: &str, to: &str) -> Option<String> {
     let uid = &known(from, uid);
     let snapshot = snapshot();
@@ -680,13 +687,19 @@ pub fn move_to(from: &str, uid: &str, to: &str) -> Option<String> {
         if own.local.as_ref().is_some_and(|l| matches!(l.problem, Some(local::Problem::Unreadable(_)))) {
             return None;
         }
-        let add = move |calendar: &mut Component| {
-            for event in &events {
-                edit::add(calendar, event.clone());
-            }
-        };
+        // (The calendar's file may be long in being written, or be held.)
+        if !read_back(&mut own) {
+            return None;
+        }
+        let text = crate::calendar::ics::written(&events);
+        own.back.push(text.clone());
+        if !keep_back(&own) {
+            own.back.pop();
+            return None;
+        }
+        let add = again(&text);
         add(&mut own.shown);
-        own.waiting.push(Arc::new(add));
+        own.waiting.push(add);
         publish_own(&own);
         WRITE.notify_one();
         true
@@ -852,6 +865,7 @@ pub fn start(told: impl Fn() + Send + 'static) {
         let mut own = OWN.lock().unwrap();
         let local = Local::open(Folder { path: crate::settings::config_dir(), apart: crate::update::language().pick("（冲突副本）", " (conflicted copy)") });
         own.shown = local.calendar().clone();
+        (own.known, own.held) = (local.known, local.held);
         own.apart = local.apart.clone();
         own.local = Some(local);
         // (Read again below, where it cannot be now.)
@@ -889,6 +903,7 @@ fn turn(mut own: std::sync::MutexGuard<Own>, unwritten: &mut bool) -> bool {
         *unwritten = false;
         // Looked at again: read where it changed outside (and nothing waits to be written over it).
         let changed = own.local.as_mut().is_some_and(Local::refresh);
+        (own.known, own.held) = own.local.as_ref().map_or((false, false), |local| (local.known, local.held));
         if changed {
             own.shown = own.local.as_ref().unwrap().calendar().clone();
             publish_own(&own);
@@ -900,6 +915,7 @@ fn turn(mut own: std::sync::MutexGuard<Own>, unwritten: &mut bool) -> bool {
     let changes = std::mem::take(&mut own.waiting);
     let waiting: Vec<Edit> = back.iter().map(|text| again(text)).chain(changes.iter().cloned()).collect();
     let mut local = own.local.take().expect("opened by start");
+    own.writing = true;
     drop(own);
     let written = local.change(|calendar| {
         for edit in &waiting {
@@ -907,6 +923,7 @@ fn turn(mut own: std::sync::MutexGuard<Own>, unwritten: &mut bool) -> bool {
         }
     });
     let mut own = OWN.lock().unwrap();
+    own.writing = false;
     if let Ok(Written::Apart(name, _)) = &written {
         own.apart = Some(name.clone());
     }
@@ -931,10 +948,43 @@ fn turn(mut own: std::sync::MutexGuard<Own>, unwritten: &mut bool) -> bool {
     for edit in own.back.iter().map(|text| again(text)).chain(own.waiting.clone()).collect::<Vec<_>>() {
         edit(&mut own.shown);
     }
+    (own.known, own.held) = (local.known, local.held);
     own.local = Some(local);
     publish_own(&own);
+    drop(own);
+    WRITTEN.notify_all();
     true
 }
+
+/// Glance going: what was changed in the local calendar is waited for to be written, till `until`. Where it cannot be by then,
+/// the calendar as it is shown is put beside Glance's settings, in "unsaved notes", not lost with it (and said so in the journal).
+pub fn ends(until: std::time::Instant) {
+    let mut own = OWN.lock().unwrap();
+    loop {
+        if own.waiting.is_empty() && !own.writing {
+            return;
+        }
+        let left = until.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        // (Tried at once, not in a while: see `start`.)
+        WRITE.notify_one();
+        own = WRITTEN.wait_timeout(own, left.min(ENDS_AGAIN)).unwrap().0;
+    }
+    let shown = crate::calendar::ics::written(std::slice::from_ref(&own.shown));
+    drop(own);
+    let (path, put) = crate::notes::store::put_aside(&crate::notes::aside(), local::FILE, &shown);
+    crate::journal::note(match put {
+        Ok(()) => format!("calendar: what was changed could not be written; the calendar is in {}", path.display()),
+        Err(error) => format!("calendar: what was changed could not be written, nor put in {} ({error})", path.display()),
+    });
+}
+
+/// Told as the local calendar was written, or could not be.
+static WRITTEN: Condvar = Condvar::new();
+/// How often it is tried again as Glance goes.
+const ENDS_AGAIN: std::time::Duration = std::time::Duration::from_millis(200);
 
 const LOOK: std::time::Duration = std::time::Duration::from_secs(20);
 /// How long after the local calendar could not be written it is tried again (or as another change is made).
@@ -1004,6 +1054,9 @@ pub fn comings(snapshot: &Snapshot, today: Day, here: &dyn Zone) -> crate::remin
             found.unread.push(calendar.key.clone());
             continue;
         }
+        if matches!(calendar.state, State::Stale(_)) {
+            found.was.push(calendar.key.clone());
+        }
         for record in calendar.records.iter() {
             for occurrence in events::expand(record, &calendar.zones, &range).occurrences {
                 let (start, end, all_day) = match occurrence.when {
@@ -1017,6 +1070,22 @@ pub fn comings(snapshot: &Snapshot, today: Day, here: &dyn Zone) -> crate::remin
         }
     }
     found
+}
+
+/// The calendars shown as they were read last though nothing says so where they are shown, those of an account by its key: this
+/// PC's own, its file held by another program, and an account's not asked for since Glance started (see `remind::Events::was`).
+pub fn as_before() -> Vec<String> {
+    let held = OWN.lock().unwrap().held;
+    held.then(|| LOCAL.to_string()).into_iter().chain(super::account::not_asked()).collect()
+}
+
+/// What the user has that `snapshot` does not hold yet, as Glance has not read it since it started: this PC's own calendar, a
+/// calendar subscribed to, all those of an account (see `remind::Events::unread`).
+pub fn awaited(snapshot: &Snapshot) -> Vec<String> {
+    let known = OWN.lock().unwrap().known;
+    let there = |key: &str| snapshot.calendars.iter().any(|calendar| calendar.key == key) && (key != LOCAL || known);
+    let calendars = std::iter::once(LOCAL.to_string()).chain(super::subscribe::followed());
+    calendars.filter(|key| !there(key)).chain(super::account::awaited()).collect()
 }
 
 /// The days from `from` up to `to` that `when` is on: those it touches (one ending at a midnight is not on the day
@@ -1156,6 +1225,24 @@ mod tests {
         std::fs::remove_dir_all(&path).unwrap();
     }
 
+    /// What waits to be written as Glance goes and cannot be is put aside, the calendar as it was shown.
+    #[test]
+    fn what_is_not_written_as_glance_goes_is_put_aside() {
+        let _one = crate::pretending();
+        let aside = || std::fs::read_dir(crate::notes::aside()).into_iter().flatten().flatten().filter_map(|entry| std::fs::read_to_string(entry.path()).ok()).filter(|text| text.contains("UID:goes-1")).count();
+        let soon = || std::time::Instant::now() + std::time::Duration::from_millis(50);
+        ends(soon());
+        assert_eq!(aside(), 0);
+        let event = ics::read(b"BEGIN:VEVENT\r\nUID:goes-1\r\nDTSTART:20261207T090000Z\r\nEND:VEVENT\r\n").unwrap().remove(0);
+        assert!(add(LOCAL, event));
+        ends(soon());
+        assert_eq!(aside(), 1);
+        let mut own = OWN.lock().unwrap();
+        own.waiting.clear();
+        local::remove(&mut own.shown, "goes-1");
+        publish_own(&own);
+    }
+
     fn calendar(key: &str, text: &str) -> Calendar {
         let text = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n{text}END:VCALENDAR\r\n");
         Calendar::of(key, key, 0x123456, Kind::Subscription, false, &ics::read(text.as_bytes()).unwrap()[0], State::Ready)
@@ -1197,7 +1284,9 @@ mod tests {
         hidden.shown = false;
         let mut reading = calendar("r", meet);
         reading.state = State::Reading;
-        let snapshot = Snapshot { calendars: vec![calendar("a", &format!("{meet}{trip}{far}")), calendar("b", weekly), hidden, reading], generation: 1 };
+        let mut stale = calendar("b", weekly);
+        stale.state = State::Stale("not reached".into());
+        let snapshot = Snapshot { calendars: vec![calendar("a", &format!("{meet}{trip}{far}")), stale, hidden, reading], generation: 1 };
         // Here +8: the review is 14:00 to 15:00 on the 1st.
         let here = zone::Changes::fixed(8 * 3600);
         let found = comings(&snapshot, day(2026, 12, 1), &here);
@@ -1212,7 +1301,7 @@ mod tests {
         assert_eq!(gyms, (-1..3).map(|n| values::wall(day(2026, 12, 1).plus(n), 19 * 3600)).collect::<Vec<_>>());
         assert!(found.comings.iter().all(|c| c.title != "Far"));
         assert_eq!(found.comings.iter().filter(|c| c.title == "Review").count(), 1, "a hidden calendar's not told of");
-        assert_eq!(found.unread, vec!["r".to_string()]);
+        assert_eq!((found.unread, found.was), (vec!["r".to_string()], vec!["b".to_string()]));
     }
 
     #[test]

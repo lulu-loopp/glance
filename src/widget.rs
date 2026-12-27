@@ -3196,9 +3196,9 @@ impl Widgets {
 
     /// Glance going: what is written in notes where they are kept (or, where it cannot be, put aside: see
     /// `Writing::put_aside`).
-    pub fn keep_as_glance_goes(&mut self) {
+    pub fn keep_as_glance_goes(&mut self, until: Instant) {
         for in_place in self.list.iter_mut().filter_map(|w| w.in_place.as_mut()) {
-            if !in_place.writing.keep(in_place.lang) {
+            if !in_place.writing.keep_by(until, in_place.lang) {
                 in_place.writing.put_aside();
                 in_place.writing.unkept = false;
             }

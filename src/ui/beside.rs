@@ -18,6 +18,7 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use windows::core::{w, HSTRING};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
@@ -116,7 +117,7 @@ enum Ask {
     /// devices no page holds and no screen needs, so that a card is kept awake by none of it.
     ScreensChanged,
     /// Glance going: what is written on the page kept (see `Beside::keep_as_glance_goes`), told when it is.
-    Quitting(Sender<()>),
+    Quitting(Instant, Sender<()>),
 }
 
 static ASKS: OnceLock<Mutex<Sender<Ask>>> = OnceLock::new();
@@ -293,16 +294,16 @@ pub fn follow_skin(skin: Skin) {
 /// What the page up was last asked to follow, or opened from (see `follow`).
 static FOLLOWED: Mutex<Option<(RECT, Skin, bool)>> = Mutex::new(None);
 
-/// Glance going: what is written on the page up kept before it goes, as long as that takes (a while at most). Else
-/// what was written since it was last kept (it is kept a moment after the last key), or all of it where it could not
-/// be (its folder's drive gone), went with Glance.
-pub fn keep_as_glance_goes() {
+/// Glance going: what is written on the page up is to be kept by `until`, or put aside: told on what is given back as it is
+/// (none: no page is up). Else what was written since it was last kept (it is kept a moment after the last key), or all of it
+/// where it could not be (its folder's drive gone), went with Glance.
+pub fn keep_as_glance_goes(until: Instant) -> Option<Receiver<()>> {
     if !is_up() {
-        return;
+        return None;
     }
     let (told, kept) = std::sync::mpsc::channel();
-    ask(Ask::Quitting(told));
-    let _ = kept.recv_timeout(std::time::Duration::from_secs(5));
+    ask(Ask::Quitting(until, told));
+    Some(kept)
 }
 
 /// The screens changed (see `Ask::ScreensChanged`). Its thread not started yet, it holds nothing to let go of.
@@ -505,8 +506,8 @@ fn run(asks: Receiver<Ask>) {
                         Ask::Close => gone(),
                         Ask::Unsee => BEHIND.with(|held| *held.borrow_mut() = (None, None, None)),
                         Ask::ScreensChanged => screens_have_changed(),
-                        Ask::Quitting(told) => {
-                            with(Beside::keep_as_glance_goes);
+                        Ask::Quitting(until, told) => {
+                            with(|page| page.keep_as_glance_goes(until));
                             let _ = told.send(());
                         }
                         // (Moved along; or opened again as it was, in the skin now, its room round it the skin's, or as
@@ -1463,8 +1464,8 @@ impl Beside {
     }
 
     /// Glance going: what is written kept (see `keep`), or, where it cannot be, put aside (see `note::Writing::put_aside`).
-    fn keep_as_glance_goes(&mut self) {
-        if !self.keep() {
+    fn keep_as_glance_goes(&mut self, until: Instant) {
+        if !self.keep_by(until) {
             if let Some(writing) = &self.writing {
                 writing.put_aside();
             }
@@ -1474,9 +1475,14 @@ impl Beside {
     /// The note written kept in its file (see `note::Writing::keep`), its name now told (see `writing_for`). Whether all
     /// that was written is kept now (a failure leaves it not kept: the page stays up, and says so).
     fn keep(&mut self) -> bool {
+        self.keep_by(Instant::now() + super::note::KEPT_WITHIN)
+    }
+
+    /// The same, waited for till `until`.
+    fn keep_by(&mut self, until: Instant) -> bool {
         let lang = self.lang;
         let Some(writing) = self.writing.as_mut() else { return true };
-        let kept = writing.keep(lang);
+        let kept = writing.keep_by(until, lang);
         *WRITING.lock().unwrap() = writing.name.clone();
         kept
     }

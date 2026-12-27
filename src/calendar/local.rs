@@ -33,6 +33,10 @@ pub struct Local {
     stamp: Option<Stamp>,
     /// Its file is there and could not be read yet: what is in it is not known, and nothing is written.
     unread: bool,
+    /// Whether it was read since Glance started (or found not to be there): till it is, what it holds is not known at all.
+    pub known: bool,
+    /// Its file could not be read as last looked at: it is as it was read before.
+    pub held: bool,
     pub problem: Option<Problem>,
     /// Whether what a save cut short left beside its place was put back (see `Folder::put_back_cut_short`).
     put_back: bool,
@@ -57,7 +61,7 @@ pub fn property(name: &str, value: &str) -> Property {
 impl Local {
     /// The calendar in `folder` (its file read, if there).
     pub fn open(folder: Folder) -> Local {
-        let mut local = Local { folder, calendar: empty(), rest: Vec::new(), stamp: None, unread: false, problem: None, put_back: false, apart: None };
+        let mut local = Local { folder, calendar: empty(), rest: Vec::new(), stamp: None, unread: false, known: false, held: false, problem: None, put_back: false, apart: None };
         local.read();
         local
     }
@@ -76,8 +80,12 @@ impl Local {
             Ok((_, stamp)) => Some(stamp),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             // (Not to be read now: as it was.)
-            Err(_) => return false,
+            Err(_) => {
+                self.held = true;
+                return false;
+            }
         };
+        self.held = false;
         let same = match (&now, &self.stamp) {
             (Some(now), Some(was)) => now.same(was),
             (None, None) => !self.unread,
@@ -92,7 +100,7 @@ impl Local {
 
     fn read(&mut self) {
         self.problem = None;
-        self.unread = false;
+        (self.unread, self.held) = (false, false);
         // (A save of it cut short, by a power cut, left it beside its place.)
         if !self.put_back {
             let (all, copies) = self.folder.put_back_cut_short();
@@ -106,16 +114,18 @@ impl Local {
                 self.calendar = empty();
                 self.rest.clear();
                 self.stamp = None;
+                self.known = true;
                 return;
             }
             // (What it was last read as stands.)
             Err(error) => {
-                self.unread = true;
+                (self.unread, self.held) = (true, true);
                 self.problem = Some(Problem::Unwritten(error.to_string()));
                 return;
             }
         };
         self.stamp = Some(stamp);
+        self.known = true;
         match ics::read(text.as_bytes()) {
             Ok(mut components) => {
                 let at = components.iter().position(|c| c.name == "VCALENDAR");
