@@ -623,10 +623,16 @@ fn opened(remote: bool, nearby: bool, send: bool, pcs: bool) -> (bool, bool) {
 trait Helping {
     /// One of its firewall rules made anew, open where `wanted`.
     fn open(&self, rule: &str, wanted: bool);
-    /// Whether it runs now.
-    fn runs(&self) -> bool;
+    /// Whether it runs now, and nearby transfer in it where `nearby` (it goes on without where that could not start).
+    fn runs(&self, nearby: bool) -> bool;
     /// It stopped, and run anew where `on`: whether it is on then.
     fn run_anew(&self, on: bool) -> bool;
+}
+
+/// Whether nearby transfer runs in the helper, as it says (its `nearby::run::said_to_run`).
+fn nearby_runs() -> bool {
+    use windows::Win32::System::Threading::{OpenMutexW, SYNCHRONIZATION_SYNCHRONIZE};
+    unsafe { OpenMutexW(SYNCHRONIZATION_SYNCHRONIZE, false, windows::core::w!("Local\\dev.weiyi.glance.remote.nearby")) }.map(Open).is_ok()
 }
 
 struct Installed<'a>(&'a Path);
@@ -636,9 +642,9 @@ impl Helping for Installed<'_> {
         open_rule(self.0, rule, wanted);
     }
 
-    fn runs(&self) -> bool {
+    fn runs(&self, nearby: bool) -> bool {
         // (Of this Glance: one its task runs from elsewhere is run from here instead.)
-        elevation::remote_enabled(self.0) && elevation::remote_runs()
+        elevation::remote_enabled(self.0) && elevation::remote_runs() && (!nearby || nearby_runs())
     }
 
     fn run_anew(&self, on: bool) -> bool {
@@ -654,7 +660,7 @@ impl Helping for Installed<'_> {
 fn run_for(helper: &impl Helping, was: (bool, bool, bool), now: (bool, bool, bool), pcs: bool, wanted: (bool, bool)) -> bool {
     let taken = |(remote, nearby, send): (bool, bool, bool)| (remote, nearby || send || pcs);
     let on = now.0 || now.1 || now.2 || pcs;
-    let goes_on = on && taken(was) == taken(now) && helper.runs();
+    let goes_on = on && taken(was) == taken(now) && helper.runs(taken(now).1);
     let open = opened(was.0, was.1, was.2, pcs);
     for (rule, open, wanted) in [(RULE, open.0, wanted.0), (NEARBY_RULE, open.1, wanted.1)] {
         if !goes_on || open != wanted {
@@ -824,12 +830,13 @@ mod tests {
     struct Pretended {
         transfer: std::cell::Cell<Option<u32>>,
         runs: std::cell::Cell<bool>,
+        nearby: std::cell::Cell<bool>,
         asked: std::cell::RefCell<Vec<String>>,
     }
 
     impl Pretended {
         fn new(runs: bool) -> Pretended {
-            Pretended { transfer: std::cell::Cell::new(runs.then_some(0)), runs: std::cell::Cell::new(runs), asked: Default::default() }
+            Pretended { transfer: std::cell::Cell::new(runs.then_some(0)), runs: std::cell::Cell::new(runs), nearby: std::cell::Cell::new(runs), asked: Default::default() }
         }
 
         /// Run for `now`, having run for `was`: what was asked of Windows for it, the transfer a little further where it goes on.
@@ -845,14 +852,15 @@ mod tests {
             self.asked.borrow_mut().push(format!("{rule} {}", if wanted { "open" } else { "closed" }));
         }
 
-        fn runs(&self) -> bool {
-            self.runs.get()
+        fn runs(&self, nearby: bool) -> bool {
+            self.runs.get() && (!nearby || self.nearby.get())
         }
 
         fn run_anew(&self, on: bool) -> bool {
             self.asked.borrow_mut().push(if on { "run anew" } else { "ended" }.into());
             self.transfer.set(None);
             self.runs.set(on);
+            self.nearby.set(on);
             on
         }
     }
@@ -888,7 +896,12 @@ mod tests {
         assert_eq!(ran(NOTHING, (true, false, false), true), [phones(true), devices(true), anew.clone()]);
         assert_eq!(ran((true, false, false), NOTHING, true), [phones(false), devices(true), anew.clone()]);
         assert_eq!(ran(SENDING, NOTHING, false), [phones(false), devices(false), "ended".to_string()]);
-        assert_eq!(Pretended::new(false).runs_for(NOTHING, SENDING, true), [phones(true), devices(true), anew]);
+        assert_eq!(Pretended::new(false).runs_for(NOTHING, SENDING, true), [phones(true), devices(true), anew.clone()]);
+        // (One that runs, its nearby transfer not: that could not start as the helper did.)
+        let without = Pretended::new(true);
+        without.nearby.set(false);
+        assert_eq!(without.runs_for(NOTHING, SENDING, true), [phones(true), devices(true), anew]);
+        assert_eq!(without.runs_for(SENDING, NOTHING, true), [phones(false)]);
     }
 
     /// A PC that only sends nearby opens its phones' rule too: what it sends a paired phone it does not reach is held

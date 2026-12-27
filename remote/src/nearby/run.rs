@@ -59,6 +59,16 @@ impl Drop for Unmade {
     }
 }
 
+/// That nearby transfer runs, said to Glance for as long as this helper goes on: by a mutex of this name being there (held by
+/// nobody). Glance starts a helper anew whose nearby transfer could not start, and leaves one alone whose does (its
+/// `phone::run_for`).
+fn said_to_run() {
+    // (Never closed: gone with this process, however it ends.)
+    if let Err(error) = unsafe { windows::Win32::System::Threading::CreateMutexW(None, false, windows::core::w!("Local\\dev.weiyi.glance.remote.nearby")) } {
+        crate::journal::note(format!("nearby: that it runs could not be said: {error}"));
+    }
+}
+
 /// Starts nearby transfer, as this PC called `name` unless its configuration says otherwise (as it says each time: see
 /// `Receiver::me`): its receiver on the first of its own ports free (another, where all of them are taken: reached
 /// then from the local network alone, as the firewall lets it), finding devices, and Glance told and asked.
@@ -109,6 +119,7 @@ pub fn start(name: &str, own: tls::Own, across: Arc<super::across::Across>) -> s
     let _ = made.set(Some(running.clone()));
     drop(unmade);
     let _ = RUNNING.set(running);
+    said_to_run();
     crate::journal::note(format!("nearby: on, as \"{}\" on port {port}, fingerprint {}", receiver.me().alias, receiver.info.fingerprint));
     let serving = receiver.clone();
     std::thread::spawn(move || serving.serve(listener));
