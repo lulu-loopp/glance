@@ -481,14 +481,18 @@ pub fn roots() -> Vec<(Tool, PathBuf)> {
 
 impl Ledger {
     /// What was kept in `dir`, whole and the parts kept after it, each in turn as far as it is as written (none kept,
-    /// or kept unreadably: nothing, to be read afresh).
-    pub fn load(dir: &Path) -> Ledger {
-        let Some((mut ledger, whole)) = std::fs::read(dir.join(FILE)).ok().and_then(|bytes| Some((Ledger::from_bytes(&bytes)?, bytes))) else {
-            return Ledger::default();
+    /// or not as it is kept now: nothing, to be read afresh). An error where either is there and cannot be read now: what
+    /// was kept is not known, and nothing is to be kept over it.
+    pub fn load(dir: &Path) -> std::io::Result<Ledger> {
+        let Some((mut ledger, base, whole_len)) = crate::kept::read(&dir.join(FILE), |bytes| Some((Ledger::from_bytes(bytes)?, sum(bytes), bytes.len() as u64)))? else {
+            return Ok(Ledger::default());
         };
-        let base = sum(&whole);
         let mut parts_len = 0;
-        if let Ok(parts) = std::fs::read(dir.join(PARTS)) {
+        let parts = match std::fs::read(dir.join(PARTS)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            read => Some(read?),
+        };
+        if let Some(parts) = parts {
             if parts.get(..8) == Some(PARTS_MAGIC) && parts.get(8..16).and_then(|b| b.try_into().ok()).map(u64::from_le_bytes) == Some(base) {
                 let mut at = PARTS_BEGINNING as usize;
                 while let Some(part) = parts.get(at..at + 8).and_then(|b| usize::try_from(u64::from_le_bytes(b.try_into().unwrap())).ok()).filter(|&len| len >= PART_BESIDES).and_then(|len| parts.get(at..at.checked_add(len)?)) {
@@ -501,8 +505,8 @@ impl Ledger {
                 parts_len = at as u64;
             }
         }
-        ledger.kept = Some((base, parts_len, whole.len() as u64));
-        ledger
+        ledger.kept = Some((base, parts_len, whole_len));
+        Ok(ledger)
     }
 
     /// Whether anything was ever read into it: records, or a provider's account.

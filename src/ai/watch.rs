@@ -276,7 +276,7 @@ fn keep(roots: impl Fn() -> Vec<(Tool, PathBuf)>, wanted: impl Fn() -> bool, tol
                 return;
             }
         }
-        let ledger = ledger.get_or_insert_with(|| Ledger::load(&dir));
+        let ledger = ledger.get_or_insert_with(|| crate::kept::waited(|| Ledger::load(&dir), |error| crate::journal::note(format!("AI usage: what was kept cannot be read yet ({error})"))));
         // (Its folder made, to be watched before the status line first writes in it: what it tells of Claude's limits
         // is taken as the records wait, too.)
         let told_in = super::statusline::folder();

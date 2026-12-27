@@ -53,6 +53,7 @@ mod folders;
 mod hang;
 #[cfg(windows)]
 mod journal;
+mod kept;
 #[cfg(windows)]
 mod notice;
 #[cfg(windows)]

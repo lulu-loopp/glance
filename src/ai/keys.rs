@@ -30,7 +30,7 @@ pub fn kept(id: &str, env: &[&'static str]) -> Kept {
 }
 
 fn kept_in(dir: &Path, id: &str, env: &[&'static str]) -> Kept {
-    if read(dir).contains_key(id) {
+    if read(dir).is_ok_and(|keys| keys.contains_key(id)) {
         return Kept::Given;
     }
     env.iter().find(|name| from_env(name).is_some()).map_or(Kept::None, |name| Kept::Env(name))
@@ -42,7 +42,7 @@ pub fn key(id: &str, env: &[&'static str]) -> Option<String> {
 }
 
 fn key_in(dir: &Path, id: &str, env: &[&'static str]) -> Option<String> {
-    match read(dir).get(id) {
+    match read(dir).unwrap_or_default().get(id) {
         Some(given) => secret::unprotect_text(given, ENTROPY),
         None => env.iter().find_map(|name| from_env(name)),
     }
@@ -59,7 +59,7 @@ pub fn give(id: &str, key: &str) -> std::io::Result<()> {
 }
 
 fn give_in(dir: &Path, id: &str, key: &str) -> std::io::Result<()> {
-    let mut keys = read(dir);
+    let mut keys = read(dir)?;
     match key.trim() {
         "" => keys.remove(id),
         key => keys.insert(id.to_string(), secret::protect_text(key, ENTROPY).ok_or_else(std::io::Error::last_os_error)?),
@@ -68,9 +68,10 @@ fn give_in(dir: &Path, id: &str, key: &str) -> std::io::Result<()> {
     super::write_whole(dir, FILE, &serde_json::to_vec_pretty(&keys).unwrap_or_default())
 }
 
-/// The keys given, by provider, protected (none where the file is not there or does not read).
-fn read(dir: &Path) -> BTreeMap<String, String> {
-    std::fs::read(dir.join(FILE)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+/// The keys given, by provider, protected. An error where they are there and cannot be read now (see `crate::kept`):
+/// one more is not kept then, as the others would be lost with it.
+fn read(dir: &Path) -> std::io::Result<BTreeMap<String, String>> {
+    Ok(crate::kept::json(&dir.join(FILE))?.unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -98,6 +99,23 @@ mod tests {
         assert_eq!(kept_in(&dir, "deepseek", &[VARIABLE]), Kept::Env(VARIABLE));
         unsafe { std::env::remove_var(VARIABLE) };
         assert_eq!((key_in(&dir, "deepseek", &[]), kept_in(&dir, "deepseek", &[])), (None, Kept::None));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A key given while those before cannot be read (another program holds the file) is refused, and they stay.
+    #[test]
+    fn a_key_given_never_loses_the_others() {
+        let dir = crate::settings::local_dir().join("keys-held");
+        give_in(&dir, "deepseek", "sk-one").unwrap();
+        // (Not to be read, and to be replaced all the same, as when that program lets go of it in between.)
+        let reading = |how: &[&str]| assert!(std::process::Command::new("icacls").arg(dir.join(FILE)).args(how).output().unwrap().status.success());
+        reading(&["/deny", "*S-1-1-0:(RD)"]);
+        assert!(std::fs::read(dir.join(FILE)).is_err());
+        assert!(give_in(&dir, "kimi", "sk-two").is_err());
+        reading(&["/remove:d", "*S-1-1-0"]);
+        assert_eq!(key_in(&dir, "deepseek", &[]).as_deref(), Some("sk-one"));
+        give_in(&dir, "kimi", "sk-two").unwrap();
+        assert_eq!(key_in(&dir, "deepseek", &[]).as_deref(), Some("sk-one"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

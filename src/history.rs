@@ -10,7 +10,7 @@
 
 use crate::reading::{CpuLimit, CpuSensors, GpuLimit, GpuSample, MemorySample, Sample, StaticInfo, SystemSample};
 use std::fs::{File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{LazyLock, Mutex};
@@ -251,12 +251,18 @@ fn offset(at: u32) -> u64 {
     HEAD + (at % SECONDS) as u64 * SLOT as u64
 }
 
-/// The file, opened to be written: begun anew where it is not one of this layout's.
+/// The file, opened to be written: begun anew where it is not one of this layout's. One that cannot be read now is left
+/// as it is: what it holds is not known.
 fn opened(dir: &Path) -> std::io::Result<File> {
     std::fs::create_dir_all(dir)?;
     let mut file = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(FILE))?;
     let mut head = vec![0u8; BEGINS.len()];
-    let ours = file.read_exact(&mut head).is_ok() && head == BEGINS && file.metadata()?.len() == HEAD + SECONDS as u64 * SLOT as u64;
+    let begun = match file.read_exact(&mut head) {
+        Ok(()) => true,
+        Err(error) if error.kind() == ErrorKind::UnexpectedEof => false,
+        Err(error) => return Err(error),
+    };
+    let ours = begun && head == BEGINS && file.metadata()?.len() == HEAD + SECONDS as u64 * SLOT as u64;
     if !ours {
         file.set_len(0)?;
         file.set_len(HEAD + SECONDS as u64 * SLOT as u64)?;
@@ -292,17 +298,29 @@ fn keep(mut file: File, seconds: Receiver<Second>) {
     }
 }
 
-/// Where each second taken is sent to be written; none where the file could not be opened.
-static KEPT: LazyLock<Mutex<Option<Sender<Second>>>> = LazyLock::new(|| {
-    let file = match opened(&crate::settings::local_dir()) {
-        Ok(file) => file,
-        Err(error) => {
-            crate::journal::note(format!("history: the readings kept could not be opened: {error}"));
-            return Mutex::new(None);
+/// Keeps what is sent (see `keep`) once the file can be opened, tried with each sent: one sent before that is not kept.
+fn opened_then_keep(seconds: Receiver<Second>) {
+    let mut said = false;
+    let file = loop {
+        match opened(&crate::settings::local_dir()) {
+            Ok(file) => break file,
+            Err(error) if !said => {
+                crate::journal::note(format!("history: the readings kept cannot be opened yet: {error}"));
+                said = true;
+            }
+            Err(_) => {}
+        }
+        if seconds.recv().is_err() {
+            return;
         }
     };
+    keep(file, seconds);
+}
+
+/// Where each second taken is sent to be written.
+static KEPT: LazyLock<Mutex<Option<Sender<Second>>>> = LazyLock::new(|| {
     let (send, seconds) = mpsc::channel();
-    std::thread::Builder::new().name("glance: readings kept".into()).spawn(move || keep(file, seconds)).expect("a thread started");
+    std::thread::Builder::new().name("glance: readings kept".into()).spawn(move || opened_then_keep(seconds)).expect("a thread started");
     Mutex::new(Some(send))
 });
 
@@ -787,5 +805,21 @@ mod tests {
         assert!(read_in(dir.as_path(), day, day + 2).is_empty());
         written(dir.as_path(), vec![second(day + 3, 50.0)]);
         assert_eq!(read_in(dir.as_path(), day, day + 5), [second(day + 3, 50.0)]);
+    }
+
+    /// A file whose beginning another program keeps from being read is not begun anew: what it holds is there after.
+    #[test]
+    fn a_day_held_by_another_program_is_left_as_it_is() {
+        let dir = crate::test_path("a_day_held");
+        let mut file = opened(&dir).unwrap();
+        file.seek(SeekFrom::Start(HEAD)).unwrap();
+        file.write_all(b"kept").unwrap();
+        let held = File::open(dir.join(FILE)).unwrap();
+        held.lock().unwrap();
+        let again = opened(&dir);
+        held.unlock().unwrap();
+        assert!(again.is_err());
+        assert!(std::fs::read(dir.join(FILE)).unwrap()[HEAD as usize..].starts_with(b"kept"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

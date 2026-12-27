@@ -2835,6 +2835,8 @@ struct Ui {
     /// Where each AI provider's key is taken from (see `ai::keys::kept`), by its id: looked at as the window is made,
     /// as the AI component's page is turned to, and as one is given or taken away.
     ai_keys: Vec<(&'static str, crate::ai::keys::Kept)>,
+    /// The key last given (or taken away: false) that could not be, till one is: its provider's lane, and its field.
+    ai_key_failed: Option<(String, usize, bool)>,
     /// What the devices' page's stage shows (see `paint_adding`); the pairing offered there and when it was asked
     /// for (it lasts `phone::OFFER_LASTS` from then), one being asked for (on another thread: see `keep_offer`), and
     /// whether the last could not be; the code that leads to the phone app, once asked for (none: it could not be
@@ -3242,6 +3244,7 @@ fn make(gfx: Rc<Gfx>, shown: Option<Option<RECT>>, to: Option<To>) -> Option<HWN
             claude_limits: crate::ai::statusline::standing(),
             claude_failed: None,
             ai_keys: ai_keys_kept(),
+            ai_key_failed: None,
             stage_shows: CodeFor::Pairing,
             offer: None,
             offering: None,
@@ -7614,6 +7617,10 @@ impl Ui {
             "xai-management" => pick(lang, "管理密钥", "Management key"),
             _ => pick(lang, "API 密钥", "API key"),
         };
+        if let Some((.., given)) = self.ai_key_failed.as_ref().filter(|(lane, at, _)| lane == id && *at == field) {
+            let words = if *given { pick(lang, "密钥未能保存，请重新粘贴", "Couldn't save the key. Paste it again") } else { pick(lang, "密钥未能移除", "Couldn't remove the key") };
+            return Some((name, words.into()));
+        }
         let provider = super::view::ai::Source::of(id).map_or("", |source| source.name(lang));
         // (A space between Chinese and a Latin name, none before a Chinese one.)
         let to = if provider.starts_with(|c: char| c.is_ascii()) { format!(" {provider}") } else { provider.to_string() };
@@ -7653,8 +7660,13 @@ impl Ui {
             return;
         }
         if let Err(error) = crate::ai::keys::give(key.id, written.unwrap_or_default()) {
+            // (Its lane, and those kept, as they were.)
             crate::journal::note(format!("An AI provider's key could not be kept ({error})"));
+            self.ai_key_failed = Some((id.to_string(), field, written.is_some()));
+            self.next_frame = Instant::now();
+            return;
         }
+        self.ai_key_failed = None;
         if written.is_some() {
             if let Some(entry) = self.prefs.ai.iter_mut().find(|entry| entry.id == id && !entry.on) {
                 entry.on = true;

@@ -311,6 +311,8 @@ struct Own {
     /// Events put back here (see `put_back`), as iCalendar has them, kept in a file of their own till the calendar's is
     /// written with them.
     back: Vec<String>,
+    /// Those kept there are not read yet (none is written over them till they are).
+    back_unread: bool,
 }
 
 /// Where the events put back are kept meanwhile.
@@ -318,8 +320,32 @@ fn back_file() -> (std::path::PathBuf, &'static str) {
     (crate::settings::local_dir().join("calendars"), "back.json")
 }
 
-/// The events put back `back` kept (none: their file let go of). Whether they are.
-fn keep_back(back: &[String]) -> bool {
+/// Those put back as Glance ran before, and not written with the calendar's file yet, read where they are not: put back
+/// before those since, and shown. Whether they are read.
+fn read_back(own: &mut Own) -> bool {
+    if own.back_unread {
+        let (folder, name) = back_file();
+        let Ok(kept) = crate::kept::json::<Vec<String>>(&folder.join(name)) else { return false };
+        let kept = kept.unwrap_or_default();
+        // (One in the calendar is back already, as it was then or changed since.)
+        let left: Vec<String> = kept.iter().filter(|text| !own.back.contains(text) && uid_in(text).is_some_and(|uid| of_uid(&own.shown, &uid).is_empty())).cloned().collect();
+        left.iter().for_each(|text| again(text)(&mut own.shown));
+        own.back.splice(0..0, left);
+        own.back_unread = false;
+        if own.back != kept {
+            keep_back(own);
+        }
+    }
+    true
+}
+
+/// The events put back `own` has kept (none: their file let go of). Whether they are: not over some that could not be read
+/// yet.
+fn keep_back(own: &Own) -> bool {
+    if own.back_unread {
+        return false;
+    }
+    let back = &own.back;
     let (folder, name) = back_file();
     if back.is_empty() && matches!(std::fs::remove_file(folder.join(name)).map_err(|error| error.kind()), Ok(()) | Err(std::io::ErrorKind::NotFound)) {
         return true;
@@ -348,7 +374,7 @@ fn again(text: &str) -> Edit {
     })
 }
 
-static OWN: Mutex<Own> = Mutex::new(Own { local: None, shown: Component { name: String::new(), properties: Vec::new(), components: Vec::new() }, waiting: Vec::new(), apart: None, back: Vec::new() });
+static OWN: Mutex<Own> = Mutex::new(Own { local: None, shown: Component { name: String::new(), properties: Vec::new(), components: Vec::new() }, waiting: Vec::new(), apart: None, back: Vec::new(), back_unread: true });
 static WRITE: Condvar = Condvar::new();
 
 fn local_name() -> &'static str {
@@ -704,7 +730,7 @@ pub(super) fn put_back(key: &str, events: Vec<Component>) -> bool {
     if !own.back.contains(&text) {
         own.back.push(text);
     }
-    let kept = keep_back(&own.back);
+    let kept = read_back(&mut own) && keep_back(&own);
     edit(&mut own.shown);
     own.waiting.push(edit);
     publish_own(&own);
@@ -804,16 +830,8 @@ pub fn start(told: impl Fn() + Send + 'static) {
         let local = Local::open(Folder { path: crate::settings::config_dir(), apart: crate::update::language().pick("（冲突副本）", " (conflicted copy)") });
         own.shown = local.calendar().clone();
         own.local = Some(local);
-        // (Those put back as Glance ran last, and not written with it yet.)
-        let (folder, name) = back_file();
-        own.back = std::fs::read(folder.join(name)).ok().and_then(|bytes| serde_json::from_slice::<Vec<String>>(&bytes).ok()).unwrap_or_default();
-        // (One in the calendar is back already, as it was then or changed since.)
-        let shown = own.shown.clone();
-        let kept = own.back.len();
-        own.back.retain(|text| uid_in(text).is_some_and(|uid| of_uid(&shown, &uid).is_empty()));
-        if own.back.len() != kept {
-            keep_back(&own.back);
-        }
+        // (Read again below, where it cannot be now.)
+        read_back(&mut own);
         for text in own.back.clone() {
             again(&text)(&mut own.shown);
         }
@@ -823,6 +841,7 @@ pub fn start(told: impl Fn() + Send + 'static) {
     let _ = std::thread::Builder::new().name("glance: calendar".into()).spawn(move || loop {
         let (own, _) = WRITE.wait_timeout_while(OWN.lock().unwrap(), LOOK, |own| own.waiting.is_empty()).unwrap();
         let mut own = own;
+        read_back(&mut own);
         if own.waiting.is_empty() && own.back.is_empty() {
             // Looked at again: read where it changed outside (and nothing waits to be written over it).
             let changed = own.local.as_mut().is_some_and(Local::refresh);
@@ -853,7 +872,7 @@ pub fn start(told: impl Fn() + Send + 'static) {
         }
         if written.is_ok() && !back.is_empty() {
             own.back.retain(|text| !back.contains(text));
-            keep_back(&own.back);
+            keep_back(&own);
         }
         // Shown as written (or as the file is now, those put back tried again in a while), with what was changed here
         // since.
@@ -1000,8 +1019,24 @@ mod tests {
         again(&kept[0])(&mut empty);
         assert_eq!(empty.components.len(), 1, "once, however often");
         let mut own = OWN.lock().unwrap();
+        // Glance started again, one kept that cannot be read (another program holds the file) is not written over, and is
+        // put back once it can be, before one put back meanwhile.
+        (own.back, own.waiting, own.shown, own.back_unread) = (Vec::new(), Vec::new(), empty.clone(), true);
+        own.shown.components.clear();
+        use std::os::windows::fs::OpenOptionsExt;
+        let held = std::fs::File::options().read(true).share_mode(0).open(folder.join(name)).unwrap();
+        assert!(!read_back(&mut own));
+        let meanwhile = kept[0].replace("back-1", "back-2");
+        own.back.push(meanwhile.clone());
+        assert!(!keep_back(&own));
+        drop(held);
+        assert!(!keep_back(&own) && read_back(&mut own));
+        assert_eq!(own.back, [kept[0].clone(), meanwhile]);
+        assert_eq!(own.shown.components.len(), 1);
+        let now: Vec<String> = serde_json::from_slice(&std::fs::read(folder.join(name)).unwrap()).unwrap();
+        assert_eq!(now, own.back);
         (own.back, own.waiting, own.shown) = Default::default();
-        assert!(keep_back(&own.back) && !folder.join(name).exists());
+        assert!(keep_back(&own) && !folder.join(name).exists());
     }
 
     fn calendar(key: &str, text: &str) -> Calendar {

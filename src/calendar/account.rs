@@ -7,7 +7,7 @@
 //! alone, in Glance's local folder: its refresh token protected for this Windows user (see `secret`), and its calendars
 //! as last read with the changes not sent yet. Disconnected, all of it goes, and Google is told to take its token back.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -201,8 +201,9 @@ struct Kept {
     settled: Vec<MoveOver>,
 }
 
-fn kept_of(key: &str) -> Kept {
-    std::fs::read(folder().join(file(key, "json"))).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+/// What is kept of the account `key`. An error where it is there and cannot be read now (see `crate::kept`).
+fn kept_of(key: &str) -> std::io::Result<Kept> {
+    Ok(crate::kept::json(&folder().join(file(key, "json")))?.unwrap_or_default())
 }
 
 fn keep(key: &str, kept: &Kept) {
@@ -275,6 +276,8 @@ pub(super) fn lang() -> Lang {
 struct Live {
     account: CalendarAccount,
     kept: Kept,
+    /// What is kept of it cannot be read yet: nothing is written over it, and nothing is asked of its provider, till it is.
+    unread: bool,
     shown: HashMap<String, Component>,
     access: Option<(String, Instant)>,
     standing: Standing,
@@ -291,12 +294,33 @@ struct Live {
 
 impl Live {
     fn new(account: CalendarAccount, kept: Kept) -> Live {
-        Live { account, kept, shown: HashMap::new(), access: None, standing: Standing::Reading, refused: None, sending: false, nudged: true, gone: false, revoke: None }
+        Live { account, kept, unread: false, shown: HashMap::new(), access: None, standing: Standing::Reading, refused: None, sending: false, nudged: true, gone: false, revoke: None }
     }
 
-    /// What is kept of it written, unless it was disconnected (its files let go of).
+    /// `account` as it was last kept.
+    fn begun(account: CalendarAccount) -> Live {
+        let mut live = Live { unread: true, ..Live::new(account, Kept::default()) };
+        if let Err(error) = live.read() {
+            crate::journal::note(format!("calendar: what is kept of an account cannot be read now ({error})"));
+        }
+        live
+    }
+
+    /// What is kept of it read, where it is not yet.
+    fn read(&mut self) -> std::io::Result<()> {
+        if self.unread {
+            self.kept = kept_of(&self.account.key)?;
+            self.unread = false;
+            if !self.kept.calendars.is_empty() {
+                self.standing = Standing::Ready;
+            }
+        }
+        Ok(())
+    }
+
+    /// What is kept of it written, unless it was disconnected (its files let go of), or was not read yet.
     fn keep(&self) {
-        if !self.gone {
+        if !self.gone && !self.unread {
             keep(&self.account.key, &self.kept);
         }
     }
@@ -359,6 +383,7 @@ pub fn start(told: impl Fn() + Send + Sync + 'static) {
 /// one's files, and the events moved to it and not made there, to be told of before those are let go of.
 fn others(accounts: &[CalendarAccount]) -> Vec<(Vec<PathBuf>, Vec<MoveOver>)> {
     let mut found: BTreeMap<String, (Vec<PathBuf>, Vec<MoveOver>)> = BTreeMap::new();
+    let mut unread = BTreeSet::new();
     for entry in std::fs::read_dir(folder()).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
         let Some(key) = name.strip_suffix(".json").or_else(|| name.strip_suffix(".token")) else { continue };
@@ -367,12 +392,15 @@ fn others(accounts: &[CalendarAccount]) -> Vec<(Vec<PathBuf>, Vec<MoveOver>)> {
         }
         let (files, unmade) = found.entry(key.to_string()).or_default();
         if name.ends_with(".json") {
-            let kept: Kept = std::fs::read(entry.path()).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
-            unmade.extend(unmade_in(&kept));
+            // (Its moves not to be told now, it is kept till they are.)
+            match crate::kept::read(&entry.path(), |bytes| Some(serde_json::from_slice::<Kept>(bytes).unwrap_or_default())) {
+                Ok(kept) => unmade.extend(unmade_in(&kept.unwrap_or_default())),
+                Err(_) => _ = unread.insert(key.to_string()),
+            }
         }
         files.push(entry.path());
     }
-    found.into_values().collect()
+    found.into_iter().filter(|(key, _)| !unread.contains(key)).map(|(_, one)| one).collect()
 }
 
 /// Each of `unmade` told of (see `tell`): whether all were, so that what was kept of them may be let go of.
@@ -482,6 +510,7 @@ pub fn follow_settings(settings: &crate::settings::Settings) {
     let mut accounts = ACCOUNTS.lock().unwrap();
     let mut gone = false;
     let mut unmade: Vec<(String, Vec<MoveOver>)> = Vec::new();
+    // (What is kept of one not read, its files are left, for the next start to tell: see `others`.)
     accounts.retain(|account| {
         let mut live = account.live.lock().unwrap();
         let stays = settings.calendar_accounts.iter().any(|a| a.key == live.account.key);
@@ -493,7 +522,9 @@ pub fn follow_settings(settings: &crate::settings::Settings) {
                 store::unpublish(&calendar_key(&live.account.key, &calendar.id));
             }
             live.revoke = token_of(&live.account.key);
-            unmade.push((live.account.key.clone(), unmade_in(&live.kept)));
+            if live.read().is_ok() {
+                unmade.push((live.account.key.clone(), unmade_in(&live.kept)));
+            }
             account.wake.notify_one();
             gone = true;
         }
@@ -508,16 +539,10 @@ pub fn follow_settings(settings: &crate::settings::Settings) {
             continue;
         }
         let account = Arc::new(Account {
-            live: Mutex::new(Live::new(wanted.clone(), kept_of(&wanted.key))),
+            live: Mutex::new(Live::begun(wanted.clone())),
             wake: Condvar::new(),
         });
-        {
-            let mut live = account.live.lock().unwrap();
-            if !live.kept.calendars.is_empty() {
-                live.standing = Standing::Ready;
-            }
-            publish(&mut live);
-        }
+        publish(&mut account.live.lock().unwrap());
         told();
         let running = account.clone();
         let _ = std::thread::Builder::new().name("glance: calendar account".into()).spawn(move || run(running));
@@ -1292,6 +1317,9 @@ fn settle(round: Result<Option<Duration>, Failure>, tries: u32, anew: bool) -> S
 }
 
 /// `account` read and its changes sent, again and again, till it is disconnected.
+/// How long what is kept of an account that could not be read is left before it is read again.
+const READ_AGAIN: Duration = Duration::from_secs(1);
+
 fn run(account: Arc<Account>) {
     let mut next = Instant::now();
     // (After a round failed: no call before then, not even for a change made.)
@@ -1324,6 +1352,16 @@ fn run(account: Arc<Account>) {
                 None => {}
             }
             live.nudged = false;
+            if live.unread {
+                if live.read().is_err() {
+                    next = Instant::now() + READ_AGAIN;
+                    continue;
+                }
+                publish(&mut live);
+                drop(live);
+                told();
+                live = account.live.lock().unwrap();
+            }
             if live.standing == Standing::SignInAgain {
                 // (Not tried again till it is signed in to again: see `connect`.)
                 next = Instant::now() + Duration::from_secs(24 * 3600);
@@ -2042,6 +2080,31 @@ mod tests {
         keep(&key, &Kept::default());
         forget(&key);
         assert!(token_of(&key).is_none() && !folder().join(file(&key, "json")).exists());
+    }
+
+    /// What is kept of an account that cannot be read as Glance starts (another program holds it) is not taken for nothing: the
+    /// changes not sent yet are read once it can be, and nothing is written over them, nor is an account that was
+    /// disconnected let go of with moves nobody was told of.
+    #[test]
+    fn what_cannot_be_read_is_not_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let key = format!("acc-held-{}", std::process::id());
+        let account = CalendarAccount { key: key.clone(), provider: Provider::Google, email: String::new(), who: String::new(), open: None };
+        let mut waits = Kept::default();
+        waits.colours.insert("made-up".into(), 3);
+        keep(&key, &waits);
+        let path = folder().join(file(&key, "json"));
+        let held = std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
+        let mut live = Live::begun(account);
+        assert!(live.unread);
+        assert!(others(&[]).iter().all(|(files, _)| !files.contains(&path)));
+        drop(held);
+        live.keep();
+        assert_eq!(kept_of(&key).unwrap().colours, waits.colours);
+        live.read().unwrap();
+        assert_eq!(live.kept.colours, waits.colours);
+        assert!(others(&[]).iter().any(|(files, _)| files.contains(&path)));
+        forget(&key);
     }
 
     /// A series of Outlook's is changed as any other: one time of it by its own id, with what was changed of it alone,

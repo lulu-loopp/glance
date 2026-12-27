@@ -275,12 +275,12 @@ fn what_was_kept_from_an_older_reading_is_read_afresh() {
     let kept = std::fs::read(dir.join(FILE)).unwrap();
     let line = kept.iter().position(|&byte| byte == b'\n').unwrap();
     let mut first: serde_json::Value = serde_json::from_slice(&kept[..line]).unwrap();
-    assert!(!Ledger::load(&dir).refresh(&roots, NOON), "kept by this reading: read on from where it was");
+    assert!(!Ledger::load(&dir).unwrap().refresh(&roots, NOON), "kept by this reading: read on from where it was");
     first.as_object_mut().unwrap().remove("read_as");
     let mut older = serde_json::to_vec(&first).unwrap();
     older.extend_from_slice(&kept[line..]);
     std::fs::write(dir.join(FILE), older).unwrap();
-    let mut again = Ledger::load(&dir);
+    let mut again = Ledger::load(&dir).unwrap();
     assert!(again.sessions_since(0).is_empty(), "an older reading's let go of");
     again.refresh(&roots, NOON);
     assert_eq!(again.sessions_since(0)[0].title.as_deref(), Some("Quieter cooling"));
@@ -382,7 +382,7 @@ fn keeps_what_was_read_from_one_run_to_the_next() {
     ledger.refresh(&roots, NOON);
     ledger.limits.push(Limit { tool: Tool::Codex, id: "codex".to_string(), name: None, plan: None, windows: vec![Window { minutes: 300, used: 1.5, resets: None }], balance: None, told: NOON });
     ledger.save(&dir).unwrap();
-    let mut again = Ledger::load(&dir);
+    let mut again = Ledger::load(&dir).unwrap();
     assert_eq!(spent(&again), spent(&ledger));
     assert_eq!(again.sessions_since(0), ledger.sessions_since(0));
     assert_eq!(again.limits(), ledger.limits());
@@ -397,7 +397,42 @@ fn keeps_what_was_read_from_one_run_to_the_next() {
     assert_eq!(again.sessions_since(0)[0].title.as_deref(), Some("Fans"));
     // (Kept unreadably: read afresh.)
     std::fs::write(dir.join(FILE), b"{not json\n").unwrap();
-    assert!(spent(&Ledger::load(&dir)).is_empty());
+    assert!(spent(&Ledger::load(&dir).unwrap()).is_empty());
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// What was kept that is there and cannot be read (a folder in its place stands for one held by another program) is not
+/// taken for none and written over: the days the records no longer tell are there once it can be.
+#[test]
+fn what_was_kept_and_cannot_be_read_is_not_lost() {
+    let dir = folder("unread");
+    let records = dir.join("records");
+    let file = records.join("p").join("s.jsonl");
+    let many: String = (0..2000).map(|n| claude("s1", &format!("msg_{n}"), &format!("req_{n}"), "2026-11-18T11:00:00Z", "claude-opus-5-5", 1, 2, 3, 4)).collect();
+    append(&file, &many);
+    let roots = [(Tool::Claude, records.clone())];
+    let mut ledger = Ledger::default();
+    ledger.refresh(&roots, NOON);
+    ledger.save(&dir).unwrap();
+    append(&file, &claude("s1", "msg_x", "req_x", "2026-11-18T11:30:00Z", "claude-opus-5-5", 5, 0, 0, 0));
+    ledger.refresh(&roots, NOON);
+    ledger.save(&dir).unwrap();
+    assert!(dir.join(PARTS).exists());
+    let _ = std::fs::remove_dir_all(&records);
+    for name in [PARTS, FILE] {
+        let (path, aside) = (dir.join(name), dir.join("aside"));
+        std::fs::rename(&path, &aside).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let unread = Ledger::load(&dir);
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&aside, &path).unwrap();
+        // (What was taken for all there is, kept as something new is told.)
+        if let Ok(mut taken) = unread {
+            taken.limits.push(Limit { tool: Tool::Codex, id: "codex".to_string(), name: None, plan: None, windows: Vec::new(), balance: None, told: NOON });
+            taken.save(&dir).unwrap();
+        }
+        assert_eq!(spent(&Ledger::load(&dir).unwrap()), spent(&ledger), "{name} not read");
+    }
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -436,7 +471,7 @@ fn keeps_what_changed_a_part_at_a_time() {
     let one_part = std::fs::metadata(dir.join(PARTS)).unwrap().len();
     let s2 = (Tool::Claude, "s2".to_string());
     assert!(ledger.sessions.contains_key(&s2));
-    let mut again = Ledger::load(&dir);
+    let mut again = Ledger::load(&dir).unwrap();
     same(&again, &ledger);
     assert!(!again.refresh(&roots, NOON), "nothing read again");
 
@@ -445,21 +480,21 @@ fn keeps_what_changed_a_part_at_a_time() {
     std::fs::File::options().write(true).open(records.join("p").join("t.jsonl")).unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_millis(NOON - 40 * DAY_MS)).unwrap();
     ledger.refresh(&roots, NOON + 2 * DAY_MS);
     assert!(!ledger.sessions.contains_key(&s2), "let go of");
-    let before = Ledger::load(&dir);
+    let before = Ledger::load(&dir).unwrap();
     ledger.save(&dir).unwrap();
     assert!(std::fs::metadata(dir.join(PARTS)).unwrap().len() > one_part);
-    same(&Ledger::load(&dir), &ledger);
-    assert!(!Ledger::load(&dir).sessions.contains_key(&s2));
+    same(&Ledger::load(&dir).unwrap(), &ledger);
+    assert!(!Ledger::load(&dir).unwrap().sessions.contains_key(&s2));
 
     // The last part cut short: read as far as the one before, the next written in its place.
     let parts = std::fs::read(dir.join(PARTS)).unwrap();
     std::fs::write(dir.join(PARTS), &parts[..parts.len() - 1]).unwrap();
-    let mut cut = Ledger::load(&dir);
+    let mut cut = Ledger::load(&dir).unwrap();
     same(&cut, &before);
     append(&file, &claude("s1", "msg_z", "req_z", "2026-11-18T11:50:00Z", "claude-opus-5-5", 9, 0, 0, 0));
     cut.refresh(&roots, NOON);
     cut.save(&dir).unwrap();
-    same(&Ledger::load(&dir), &cut);
+    same(&Ledger::load(&dir).unwrap(), &cut);
 
     // Cut short by another meanwhile: nothing written after what is left, kept whole instead.
     std::fs::write(dir.join(PARTS), &std::fs::read(dir.join(PARTS)).unwrap()[..PARTS_BEGINNING as usize]).unwrap();
@@ -467,7 +502,7 @@ fn keeps_what_changed_a_part_at_a_time() {
     cut.refresh(&roots, NOON);
     cut.save(&dir).unwrap();
     assert!(!dir.join(PARTS).exists());
-    same(&Ledger::load(&dir), &cut);
+    same(&Ledger::load(&dir).unwrap(), &cut);
 
     // Kept whole again as it was: the parts kept after the one before (were they not let go of) are not taken after it.
     let whole_before = std::fs::read(dir.join(FILE)).unwrap();
@@ -479,16 +514,16 @@ fn keeps_what_changed_a_part_at_a_time() {
     cut.save(&dir).unwrap();
     std::fs::write(dir.join(PARTS), &stale).unwrap();
     assert!(std::fs::read(dir.join(FILE)).unwrap() != whole_before);
-    same(&Ledger::load(&dir), &cut);
+    same(&Ledger::load(&dir).unwrap(), &cut);
 
     // The parts grown past half the whole: kept whole anew, the parts let go of.
-    let mut whole_again = Ledger::load(&dir);
+    let mut whole_again = Ledger::load(&dir).unwrap();
     let more: String = (0..2000).map(|n| claude("s1", &format!("more_{n}"), &format!("rq_{n}"), "2026-11-18T11:55:00Z", "claude-opus-5-5", 1, 0, 0, 0)).collect();
     append(&file, &more);
     whole_again.refresh(&roots, NOON);
     whole_again.save(&dir).unwrap();
     assert!(!dir.join(PARTS).exists());
-    same(&Ledger::load(&dir), &whole_again);
+    same(&Ledger::load(&dir).unwrap(), &whole_again);
     let _ = std::fs::remove_dir_all(dir);
 }
 
@@ -582,7 +617,7 @@ fn reads_this_pcs_records() {
     ledger.save(&dir).unwrap();
     let kept = std::fs::metadata(dir.join(FILE)).unwrap().len();
     let again = std::time::Instant::now();
-    let mut loaded = Ledger::load(&dir);
+    let mut loaded = Ledger::load(&dir).unwrap();
     loaded.refresh(&roots, crate::station::now_ms());
     let again = again.elapsed();
     let usage = ledger.usage(now);
@@ -915,20 +950,20 @@ fn reads_workbuddys_requests_and_those_of_its_agents() {
     let today = |ledger: &Ledger| ledger.credits_between(at, NOON).into_iter().map(|(_, credits)| (credits * 100.0).round()).sum::<f64>();
     ledger.save(&kept).unwrap();
     let whole = std::fs::read(kept.join(FILE)).unwrap();
-    let mut again = Ledger::load(&kept);
+    let mut again = Ledger::load(&kept).unwrap();
     assert_eq!((told(&again), today(&again)), (told(&ledger), 544.0));
     append(&file, "{\"type\":\"ai-title\",\"aiTitle\":\"The cart\",\"sessionId\":\"s1\"}\n");
     append(&file, &workbuddy("m3", at + 60_000, "s1", 10, 0, 5, 0, 0.56));
     assert!(again.refresh(&roots, NOON));
     again.save(&kept).unwrap();
     assert!(kept.join(PARTS).exists() && std::fs::read(kept.join(FILE)).unwrap() == whole, "kept as a part");
-    let loaded = Ledger::load(&kept);
+    let loaded = Ledger::load(&kept).unwrap();
     let (_, sessions, _) = told(&loaded);
     assert_eq!((sessions[0].2.as_deref(), sessions[0].3, today(&loaded)), (Some("The cart"), 2_145, 600.0));
     // (Let go of with the days before those kept, there too.)
     assert!(again.refresh(&[], NOON + (KEPT_DAYS + 1) * DAY_MS));
     again.save(&kept).unwrap();
-    assert!(again.credits.is_empty() && Ledger::load(&kept).credits.is_empty());
+    assert!(again.credits.is_empty() && Ledger::load(&kept).unwrap().credits.is_empty());
     let _ = std::fs::remove_dir_all(dir);
     let _ = std::fs::remove_dir_all(kept);
 }

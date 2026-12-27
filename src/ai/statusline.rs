@@ -450,11 +450,11 @@ pub fn take_out() -> Result<(), String> {
     Err(CHANGING.into())
 }
 
-/// As `take_out`, once. Its settings not read (but where there are none), what it took the place of is kept, to be put
-/// back as they are.
+/// As `take_out`, once. Its settings not read (but where there are none), or what it took the place of there and not to
+/// be read now, all stays as it is, to be put back as they are.
 fn take_out_once() -> Result<(), Unwritten> {
     let folder = folder();
-    let replaced: Option<Replaced> = std::fs::read(folder.join(REPLACED)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok());
+    let replaced: Option<Replaced> = crate::kept::json(&folder.join(REPLACED)).map_err(|error| error.to_string())?;
     let file = settings_file().ok_or("no settings folder")?;
     let file = std::fs::canonicalize(&file).unwrap_or(file);
     if let Some(text) = read_settings(&file)? {
@@ -853,6 +853,17 @@ mod tests {
         std::fs::write(&file, &ours).unwrap();
         assert_eq!(follow(false), Ok(Standing::Out));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "put back");
+        // What it took the place of kept, and not read as it is taken out (a folder in its place again): the settings stay
+        // as they are, and it is put back once it is read.
+        assert_eq!(follow(true), Ok(Standing::In));
+        let (kept, aside) = (folder().join(REPLACED), folder().join("aside"));
+        std::fs::rename(&kept, &aside).unwrap();
+        std::fs::create_dir(&kept).unwrap();
+        assert!(follow(false).is_err() && standing() == Standing::In);
+        std::fs::remove_dir(&kept).unwrap();
+        std::fs::rename(&aside, &kept).unwrap();
+        assert_eq!(follow(false), Ok(Standing::Out));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "the user's own put back");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
