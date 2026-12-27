@@ -46,12 +46,33 @@ pub fn memory_modules() -> Vec<Module> {
 
 /// Every populated memory slot `table` lists.
 pub fn modules(table: &[u8]) -> Vec<Module> {
-    structures(table).filter(|(kind, _)| *kind == MEMORY_DEVICE).filter_map(|(_, fields)| memory_device(fields)).collect()
+    structures(table).filter(|(kind, _, _)| *kind == MEMORY_DEVICE).filter_map(|(_, fields, _)| memory_device(fields)).collect()
+}
+
+/// Every populated memory slot `table` lists, for a report: its name, the module's size, and who made it and its part
+/// number as the firmware has them (never its serial number).
+pub fn modules_said(table: &[u8]) -> Vec<String> {
+    let said = |(_, fields, strings): (u8, &[u8], &[u8])| {
+        let module = memory_device(fields)?;
+        // (A string by its number, from 1. None is 0.)
+        let text = |at: usize| {
+            let number = *fields.get(at)? as usize;
+            let text = strings.split(|&byte| byte == 0).nth(number.checked_sub(1)?)?;
+            Some(String::from_utf8_lossy(text).trim().to_string()).filter(|text| !text.is_empty())
+        };
+        let named = |at| text(at).unwrap_or_else(|| "not said".into());
+        Some(format!("{}: {} {}, maker {}, part {}", named(0x10), size(module.megabytes), module.kind, named(0x17), named(0x1A)))
+    };
+    structures(table).filter(|(kind, _, _)| *kind == MEMORY_DEVICE).filter_map(said).collect()
+}
+
+fn size(megabytes: u64) -> String {
+    if megabytes % 1024 == 0 { format!("{} GB", megabytes / 1024) } else { format!("{megabytes} MB") }
 }
 
 /// The chassis type of each enclosure `table` lists (its lock, the top bit, left out).
 pub fn chassis(table: &[u8]) -> Vec<u8> {
-    structures(table).filter(|(kind, _)| *kind == ENCLOSURE).filter_map(|(_, fields)| fields.get(0x05)).map(|kind| kind & 0x7F).collect()
+    structures(table).filter(|(kind, _, _)| *kind == ENCLOSURE).filter_map(|(_, fields, _)| fields.get(0x05)).map(|kind| kind & 0x7F).collect()
 }
 
 /// The chassis types SMBIOS has for a machine carried about: portable, laptop, notebook, hand-held, sub-notebook,
@@ -65,8 +86,8 @@ pub fn portable(chassis: &[u8]) -> bool {
     chassis.iter().any(|kind| PORTABLE.contains(kind))
 }
 
-/// Each structure of `table`: its type, and its formatted part.
-fn structures(table: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
+/// Each structure of `table`: its type, its formatted part, and its strings (each ended by a zero but the last).
+fn structures(table: &[u8]) -> impl Iterator<Item = (u8, &[u8], &[u8])> {
     let mut at = 0;
     std::iter::from_fn(move || {
         if at + 4 > table.len() {
@@ -83,8 +104,9 @@ fn structures(table: &[u8]) -> impl Iterator<Item = (u8, &[u8])> {
         while next + 1 < table.len() && !(table[next] == 0 && table[next + 1] == 0) {
             next += 1;
         }
+        let strings = &table[at + length..next.min(table.len())];
         at = next + 2;
-        Some((kind, fields))
+        Some((kind, fields, strings))
     })
 }
 
@@ -132,7 +154,6 @@ pub fn speed(modules: &[Module]) -> Option<(u16, Option<u16>)> {
 pub fn describe(modules: &[Module]) -> Option<String> {
     let first = modules.first()?;
     let alike = modules.iter().all(|m| m.megabytes == first.megabytes);
-    let size = |mb: u64| if mb % 1024 == 0 { format!("{} GB", mb / 1024) } else { format!("{mb} MB") };
     let mut text = if alike {
         format!("{} × {}", modules.len(), size(first.megabytes))
     } else {
@@ -251,6 +272,18 @@ mod tests {
         assert_eq!(desktop.len(), 2);
         assert!(desktop.iter().all(|m| (m.megabytes, m.kind, m.form_factor, m.memory_type, m.speed) == (32768, "DDR5", 0x09, 0x22, Some(6000))));
         assert_eq!(describe(&desktop).unwrap(), "2 × 32 GB DDR5-6000");
+    }
+
+    /// Each module of a report by its slot, its maker and part from the strings after it. What the firmware leaves out
+    /// is said to be, and an empty slot is none.
+    #[test]
+    fn says_which_module_is_in_which_slot() {
+        let mut table = vec![0u8; 40];
+        (table[0], table[1], table[0x0D], table[0x0E], table[0x12]) = (17, 40, 0x20, 0x0D, 0x22);
+        (table[0x10], table[0x17], table[0x1A]) = (1, 2, 3);
+        table.extend(b"DIMM 0\0Crucial\0CT8G56C46S5.C8B1 \0\0");
+        table.extend(examples::desktop().split_off(24));
+        assert_eq!(modules_said(&table), ["DIMM 0: 8 GB DDR5, maker Crucial, part CT8G56C46S5.C8B1", "not said: 32 GB DDR5, maker not said, part not said", "not said: 32 GB DDR5, maker not said, part not said"]);
     }
 
     #[test]

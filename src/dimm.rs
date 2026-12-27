@@ -33,6 +33,10 @@ const SPD5118_ADDRESSES: std::ops::Range<u64> = 0x50..0x58;
 const SPD5118_TYPE: (u64, u64) = (0x00, 0x01);
 const SPD5118_TEMP_CONFIG: u64 = 0x1A;
 const SPD5118_TEMP: u64 = 0x31;
+/// What else a hub that is not taken for one tells of why: what it can do (MR5, bit 1 set where it has a sensor), and how
+/// it is read (MR11, bit 3 set where by two-byte addresses, the lowest three its page).
+const SPD5118_CAPABILITY: u64 = 0x05;
+const SPD5118_MODE: u64 = 0x0B;
 
 /// DDR4: each module's sensor answers at 0x18 + its slot.
 const JC42_ADDRESSES: std::ops::Range<u64> = 0x18..0x20;
@@ -90,9 +94,11 @@ pub struct Dimms {
     kind: Kind,
     /// The bus address of each module's sensor, by slot.
     sensors: Vec<u64>,
-    /// The modules whose hub did not answer, and those whose hub has its sensor switched off.
+    /// The modules with no hub found, and those whose hub has its sensor switched off.
     missing: usize,
     off: usize,
+    /// Where modules have no hub found: what answered at the hubs' other addresses (see `other`).
+    others: Vec<String>,
     /// The latest readings and when they were read, kept while another program holds the bus or a module does not
     /// answer (no longer than `STALE_AFTER`).
     last: (Vec<f32>, std::time::Instant),
@@ -164,7 +170,8 @@ impl Dimms {
             said += &format!(", {} switched off", self.off);
         }
         if self.missing > 0 {
-            said += &format!(", {} module(s) did not answer", self.missing);
+            let others = if self.others.is_empty() { "nothing answers at the other addresses".to_string() } else { self.others.join(", ") };
+            said += &format!(", {} module(s) with no such sensor found ({others})", self.missing);
         }
         said
     }
@@ -215,7 +222,8 @@ impl Dimms {
         if !spd5118.is_empty() {
             let off = configured.iter().filter(|(_, config)| config.is_some_and(|config| config & 1 == 1)).count();
             let missing = looked.hubs.saturating_sub(spd5118.len() + off);
-            return Ok(Dimms { module, kind: Kind::Spd5118, missing, off, last: (Vec::new(), std::time::Instant::now()), silent: false, sensors: spd5118 });
+            let others = if missing > 0 { SPD5118_ADDRESSES.filter(|address| !hubs.contains(address)).filter_map(|address| other(address, |register| byte(address, register))).collect() } else { Vec::new() };
+            return Ok(Dimms { module, kind: Kind::Spd5118, missing, off, others, last: (Vec::new(), std::time::Instant::now()), silent: false, sensors: spd5118 });
         }
         // A DDR4 sensor: as Linux's jc42 checks, reserved bits clear and a
         // manufacturer set.
@@ -239,7 +247,7 @@ impl Dimms {
                 true => Missing::None,
             });
         }
-        Ok(Dimms { module, kind: Kind::Jc42, missing: 0, off: 0, last: (Vec::new(), std::time::Instant::now()), silent: false, sensors: jc42 })
+        Ok(Dimms { module, kind: Kind::Jc42, missing: 0, off: 0, others: Vec::new(), last: (Vec::new(), std::time::Instant::now()), silent: false, sensors: jc42 })
     }
 
     /// Each module's temperature (°C), in slot order. While another program
@@ -286,6 +294,15 @@ impl Dimms {
         let (last, at) = &self.last;
         if at.elapsed() < STALE_AFTER { last.clone() } else { Vec::new() }
     }
+}
+
+/// What answers at a hub's `address` and is not taken for one, by its registers as `read` reads them: its type, what it can
+/// do and how it is read (each `--` where that did not answer). None where nothing there does.
+fn other(address: u64, read: impl Fn(u64) -> Option<u64>) -> Option<String> {
+    let [first, second] = [SPD5118_TYPE.0, SPD5118_TYPE.1].map(&read);
+    first.or(second)?;
+    let said = |value: Option<u64>| value.map_or_else(|| "--".to_string(), |value| format!("{:02X}", value & 0xFF));
+    Some(format!("at {address:#x}: type {} {}, capability {}, mode {}", said(first), said(second), said(read(SPD5118_CAPABILITY)), said(read(SPD5118_MODE))))
 }
 
 /// Why a transfer read nothing.
@@ -353,6 +370,15 @@ mod tests {
         // JC-42: 0x01A2 is 26.125 °C; the top three bits are flags.
         assert_eq!(jc42_celsius(0xE1A2), 26.125);
         assert_eq!(jc42_celsius(0x1FF0), -1.0);
+    }
+
+    /// What answers and is no hub Glance reads is told with what it says of itself, and an address with nothing on it is not.
+    #[test]
+    fn what_answers_in_a_hubs_place_is_told() {
+        let two_byte = |register| [(0x00, 0x51), (0x01, 0x08), (0x05, 0x00), (0x0B, 0x08)].into_iter().find(|(at, _)| *at == register).map(|(_, value)| value);
+        assert_eq!(other(0x51, two_byte).unwrap(), "at 0x51: type 51 08, capability 00, mode 08");
+        assert_eq!(other(0x52, |register| (register == 0x01).then_some(0x18)).unwrap(), "at 0x52: type -- 18, capability --, mode --");
+        assert_eq!(other(0x53, |_| None), None);
     }
 
     /// A transfer the bus never finished is told from one nothing answered: PawnIO's timeout is ERROR_SEM_TIMEOUT,

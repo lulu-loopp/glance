@@ -42,6 +42,8 @@ pub fn report() -> String {
         ),
         format!("Memory: {}", info.memory_modules.clone().unwrap_or_else(|| "unknown".into())),
     ];
+    // (Which are no pair shows here, where one's sensor is not found.)
+    lines.extend(crate::smbios::modules_said(&crate::smbios::table()).into_iter().map(|module| format!("Memory module {module}")));
     lines.extend(info.gpus.iter().map(|gpu| format!("GPU: {}", gpu.name)));
     lines.push(format!("Drawn on: {} ({} devices held)", crate::ui::gfx::drawn_on().unwrap_or_else(|| "nothing yet".into()), crate::ui::gfx::alive()));
     // (Each screen's name, which what is laid out on it is kept under: two screens are never to share one.)
