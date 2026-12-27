@@ -1102,7 +1102,7 @@ mod pmo {
 }
 
 /// MCHOSE's mice and its V9 Pro 2 headset, on their 2.4 GHz receiver (a mouse on its cable too), asked over the
-/// vendor's own HID collection as MCHOSE's software asks, in one of three protocols (the mice's as
+/// vendor's own HID collection as MCHOSE's software asks, in one of six protocols (the mice's as
 /// icepie/mchose-linux and ackd7/MCHOSE-A7V2UltraPlus-Battery tell them, both MIT, the headset's as its frames were
 /// captured between its receiver and MCHOSE's M HUB, in Glance's issue 48, and as brayanspagnol/OpenMHub reads them):
 ///
@@ -1186,6 +1186,19 @@ mod mchose {
     const KEYS_READ: u8 = 56;
     const KEYS_PROFILE_LENGTH: u16 = 64;
     const KEYS_CHARGE: usize = 32;
+    /// The sixth protocol, the older keyboards' receivers (the G87's and those of its generation, as
+    /// HoanNguyen1711/mchose-g87-controller-ubuntu, MIT, and marsuyone/mchose-battery-tray tell it, each read on a G87):
+    /// their vendor and products, their vendor collection's usage page, and their report (its id first, 20 bytes).
+    const BY_VENDOR: u16 = 0x41E4;
+    const BY_RECEIVERS: [u16; 2] = [0x2001, 0x2004];
+    const BY_PAGE: u16 = 0xFF02;
+    const BY_REPORT: u8 = 0x13;
+    const BY_REPORT_LENGTH: usize = 20;
+    /// Its question of the battery, and how long its answer is waited for: a keyboard that idles takes a while to wake to it,
+    /// one asleep does not answer.
+    const BY_BATTERY: u8 = 0x4A;
+    const BY_WAITED: Duration = Duration::from_millis(1000);
+    const BY_TRIES: usize = 2;
 
     /// What a receiver or cable answered.
     #[derive(Clone, Debug, PartialEq)]
@@ -1253,6 +1266,18 @@ mod mchose {
                 let Some(mut channel) = channel else { continue };
                 let answer = if mouse { v3(&mut channel, !V3_RECEIVERS.contains(&product)) } else { keys_state(&mut channel) };
                 let name = channel.product_name().unwrap_or_else(|| "MCHOSE".into());
+                answers.retain(|(there, _, answer)| !(*there == at && answer.is_none()));
+                answers.push((at, name, answer));
+            }
+            for path in hid::paths(&format!("{BY_VENDOR:04x}")) {
+                let Some(at) = hardware(&path).filter(|_| hid::product(&path).is_some_and(|product| BY_RECEIVERS.contains(&product))) else { continue };
+                if answers.iter().any(|(there, _, answer)| *there == at && answer.is_some()) {
+                    continue;
+                }
+                let Some(mut channel) = hid::Collection::open(&path, |caps| caps.UsagePage == BY_PAGE).filter(|channel| channel.output == BY_REPORT_LENGTH) else { continue };
+                let answer = by(&mut channel);
+                // (Some of these receivers call themselves a receiver alone.)
+                let name = channel.product_name().filter(|name| name.to_lowercase().contains("mchose")).unwrap_or_else(|| "MCHOSE".into());
                 answers.retain(|(there, _, answer)| !(*there == at && answer.is_none()));
                 answers.push((at, name, answer));
             }
@@ -1591,6 +1616,41 @@ mod mchose {
         let mut sorted = slots.to_vec();
         sorted.sort_unstable();
         Some(if sorted == [0, 1, 2, 3] { slots[usize::from(slot)] } else { slot })
+    }
+
+    /// The sixth protocol: the keyboard's battery, asked of `channel` (its output report 20 long). None where it was not
+    /// answered.
+    pub(super) fn by(channel: &mut hid::Collection) -> Option<Answer> {
+        for _ in 0..BY_TRIES {
+            channel.read();
+            if !channel.write(&by_asked(BY_BATTERY), WAITED) {
+                return None;
+            }
+            match channel.awaited(BY_WAITED, by_answer) {
+                hid::Awaited::Took(answer) => return Some(answer),
+                hid::Awaited::Late => {}
+                hid::Awaited::Failed => return None,
+            }
+        }
+        None
+    }
+
+    /// The sixth protocol's read of `command`: its report's id, the command, 1, zeros, and last the sum of every byte
+    /// before it.
+    pub(super) fn by_asked(command: u8) -> [u8; BY_REPORT_LENGTH] {
+        let mut report = [0u8; BY_REPORT_LENGTH];
+        report[..3].copy_from_slice(&[BY_REPORT, command, 0x01]);
+        report[BY_REPORT_LENGTH - 1] = report[..BY_REPORT_LENGTH - 1].iter().fold(0u8, |sum, byte| sum.wrapping_add(*byte));
+        report
+    }
+
+    /// What an input report tells of the battery, by the sixth protocol: its id, the command, how many reports the answer is,
+    /// which of them this is (the first), how long its data is, then the charge (a percent) and whether it charges (that
+    /// byte's high half). None where it is no such reply.
+    pub(super) fn by_answer(report: &[u8]) -> Option<Answer> {
+        let [BY_REPORT, BY_BATTERY, _, 0, length, level, state, ..] = *report else { return None };
+        let level = Some(level).filter(|level| length >= 2 && (1..=100).contains(level))?;
+        Some(Answer::Read { kind: Kind::Keyboard, mouse: None, level, charging: state >> 4 != 0, cable: false })
     }
 
     /// What a profile's settings tell of the charge: none where it is past 100.
@@ -2180,6 +2240,23 @@ mod tests {
             g3_answer, headset_answer, headset_asked, headset_data, keys_answer, keys_asked, keys_data, keys_profile, state_answer, state_asked, v3_answer, v3_asked, v3_reply, Answer, Reader, V3Reply,
         };
         use super::super::*;
+
+        /// The G87's receiver is asked as M HUB asks it, and its answers read: 52 % as captured from one, a charging one, and
+        /// what is no answer to it (the question given back, another command's, a second part, no charge told).
+        #[test]
+        fn a_g87_tells_its_charge() {
+            use super::super::mchose::{by_answer, by_asked};
+            let asked = by_asked(0x4A);
+            assert_eq!((asked.len(), &asked[..4], asked[19]), (20, [0x13, 0x4A, 0x01, 0x00].as_slice(), 0x5E));
+            let told = |head: [u8; 7]| by_answer(&[head.as_slice(), &[0; 13]].concat());
+            let read = |level, charging| Some(Answer::Read { kind: Kind::Keyboard, mouse: None, level, charging, cable: false });
+            assert_eq!(told([0x13, 0x4A, 0x01, 0x00, 0x02, 0x34, 0x01]), read(52, false));
+            assert_eq!(told([0x13, 0x4A, 0x01, 0x00, 0x02, 0x64, 0x11]), read(100, true));
+            for wrong in [[0x13, 0x4A, 0x01, 0x00, 0x00, 0x00, 0x00], [0x13, 0x44, 0x01, 0x00, 0x02, 0x34, 0x01], [0x13, 0x4A, 0x02, 0x01, 0x02, 0x34, 0x01], [0x13, 0x4A, 0x01, 0x00, 0x02, 0xFF, 0x01]] {
+                assert_eq!(told(wrong), None, "{wrong:?}");
+            }
+            assert!(by_answer(&asked).is_none() && by_answer(&[0x13]).is_none());
+        }
 
         /// A device its question is written to and nothing can be read from, as one unplugged as it is asked is: no
         /// question waits for its answer to the end, nor is it asked again (a file opened for writing alone stands for
