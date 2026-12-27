@@ -96,7 +96,7 @@ pub fn last_touch() -> String {
     let ago = |at: u32| crate::actions::tick().wrapping_sub(at);
     let (touched, nothing) = heard();
     let touch = touched.map(|(device, at)| format!("last touched {} ms before, by {device}", ago(at)));
-    let nothing = nothing.map(|(device, at)| format!("a report that said nothing {} ms before, from {device}", ago(at)));
+    let nothing = nothing.map(|(device, at)| format!("a report that was no touch {} ms before, from {device}", ago(at)));
     match (touch, nothing) {
         (None, None) => "nothing was heard from".into(),
         (touch, nothing) => [touch, nothing].into_iter().flatten().collect::<Vec<_>>().join("; "),
