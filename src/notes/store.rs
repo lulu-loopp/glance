@@ -152,9 +152,10 @@ impl Folder {
         for (entry, aside) in entries.iter().zip(&names) {
             let Some((name, own)) = aside.strip_prefix('.').and_then(|aside| aside.strip_suffix(".glance-was")).and_then(|aside| aside.rsplit_once('.')) else { continue };
             // (A name cut to fit is not the note's: see `hidden`.)
-            let whole = own.len() == 16 && own.bytes().all(|byte| byte.is_ascii_hexdigit()) && name.to_lowercase().ends_with(".md");
-            let writing = |other: &String| other.strip_prefix(&format!(".{name}.")).is_some_and(|rest| rest.len() == 16 + ".glance-writing".len() && rest.ends_with(".glance-writing"));
-            if whole && names.iter().any(writing) && matches!(self.path.join(name).try_exists(), Ok(false)) {
+            let whole = own.len() == 16 && own.bytes().all(|byte| byte.is_ascii_hexdigit()) && std::path::Path::new(name).extension().is_some();
+            // (Of the same save: another's left there says nothing of this one.)
+            let writing = format!(".{name}.{own}.glance-writing");
+            if whole && names.contains(&writing) && matches!(self.path.join(name).try_exists(), Ok(false)) {
                 let done = crate::os::move_new(&entry.path(), &self.path.join(name));
                 crate::journal::note(format!("notes: a save of {name} was cut short; it is as it was before it ({done:?})"));
             }
@@ -198,13 +199,14 @@ impl Folder {
     fn put(&self, name: &str, text: &str, was: Option<Stamp>) -> std::io::Result<Written> {
         let path = self.path.join(name);
         let bytes = text.as_bytes();
-        let beside = self.beside(name, "writing", bytes)?;
+        let own = RandomState::new().build_hasher().finish();
+        let beside = self.written_at(self.hidden_of(name, "writing", own), bytes)?;
         let placed = match was {
             None => crate::os::move_new(&beside, &path),
             Some(was) => {
                 // (Kept under a name of its own each time: one left by a save cut short, never looked at, is never
                 // written over or taken away by the next.)
-                let displaced = self.hidden(name, "was");
+                let displaced = self.hidden_of(name, "was", own);
                 match put_over(&beside, &path, &displaced) {
                     Ok(()) => {
                         let as_read = std::fs::read(&displaced).is_ok_and(|displaced| was.same(&Stamp::of(&displaced, 0)));
@@ -217,8 +219,13 @@ impl Folder {
                     // (Its file moved to where it is kept, and this not put in its place: put back where it was. Another put
                     // there meanwhile stays, and it goes to a conflict's copy unless it is the one read, which both follow.)
                     Err(error) => {
-                        let back = crate::os::move_new(&displaced, &path);
-                        if back.is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound) {
+                        let back = crate::os::move_new(&displaced, &path).map_err(|error| error.kind());
+                        // (Nor to be put back now, both stay beside its place, and are made one again as the folder is next
+                        // begun to be read: see `put_back_cut_short`. What is written here is written again.)
+                        if back.is_err_and(|kind| !matches!(kind, std::io::ErrorKind::NotFound | std::io::ErrorKind::AlreadyExists)) {
+                            return Err(error);
+                        }
+                        if back == Err(std::io::ErrorKind::AlreadyExists) {
                             if std::fs::read(&displaced).is_ok_and(|kept| was.same(&Stamp::of(&kept, 0))) {
                                 std::fs::remove_file(&displaced)?;
                             } else {
@@ -328,7 +335,11 @@ impl Folder {
     /// A file of Glance's own beside the note `name`, for `what`: hidden by its dot, and by a name no other has, whoever
     /// writes in the folder at the same time (Glance on another PC that shares or syncs it among them).
     fn hidden(&self, name: &str, what: &str) -> PathBuf {
-        let own = RandomState::new().build_hasher().finish();
+        self.hidden_of(name, what, RandomState::new().build_hasher().finish())
+    }
+
+    /// The same, of the save `own`: what is written and what it takes the place of are known by it to be of one save.
+    fn hidden_of(&self, name: &str, what: &str, own: u64) -> PathBuf {
         // (Of a long name its beginning, that the whole is no longer than a name may be.)
         let mut room = 210;
         let name: String = name.chars().take_while(|c| { room -= c.len_utf16() as i32; room >= 0 }).collect();
@@ -337,7 +348,10 @@ impl Folder {
 
     /// `bytes` written beside the note `name` in a new file, to be given a name of the folder's (see `hidden`). Where it is.
     fn beside(&self, name: &str, what: &str, bytes: &[u8]) -> std::io::Result<PathBuf> {
-        let path = self.hidden(name, what);
+        self.written_at(self.hidden(name, what), bytes)
+    }
+
+    fn written_at(&self, path: PathBuf, bytes: &[u8]) -> std::io::Result<PathBuf> {
         // (On the disk before it takes the note's place, which a power cut would else leave with neither's words.)
         let mut file = std::fs::File::create_new(&path)?;
         let written = file.write_all(bytes).and_then(|()| file.sync_all());
@@ -675,10 +689,11 @@ mod tests {
         use std::os::windows::fs::OpenOptionsExt;
         let folder = folder("cut-between");
         let Written::Done(_) = folder.write("待办.md", "- [ ] one", None).unwrap() else { panic!("written") };
-        crate::os::move_new(&folder.path.join("待办.md"), &folder.hidden("待办.md", "was")).unwrap();
-        folder.beside("待办.md", "writing", b"- [ ] one, and more").unwrap();
+        crate::os::move_new(&folder.path.join("待办.md"), &folder.hidden_of("待办.md", "was", 7)).unwrap();
+        folder.written_at(folder.hidden_of("待办.md", "writing", 7), b"- [ ] one, and more").unwrap();
         // (One whose save was done, what it took the place of left, and which was deleted since.)
         std::fs::write(folder.hidden("gone.md", "was"), "deleted").unwrap();
+        folder.beside("gone.md", "writing", b"of another save").unwrap();
         folder.write("b.md", "b", None).unwrap();
         std::fs::write(folder.hidden("b.md", "was"), "before").unwrap();
         assert_eq!(folder.notes().len(), 1);

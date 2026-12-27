@@ -54,6 +54,8 @@ impl Local {
     /// The calendar in `folder` (its file read, if there).
     pub fn open(folder: Folder) -> Local {
         let mut local = Local { folder, calendar: empty(), rest: Vec::new(), stamp: None, unread: false, problem: None };
+        // (A save of it cut short, by a power cut, left it beside its place.)
+        local.folder.put_back_cut_short();
         local.read();
         local
     }
@@ -400,6 +402,22 @@ mod tests {
         assert!(!local.refresh() && local.calendar().components.len() == 2);
         drop(held);
         assert_eq!((Local::open(folder()).calendar().components.len(), std::fs::read_dir(&dir).unwrap().count()), (2, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A save of the calendar cut short between its two moves: it is there again as it was before it.
+    #[test]
+    fn a_calendar_whose_save_was_cut_short_is_not_empty() {
+        let dir = crate::test_path("calendar-cut-short");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = || Folder { path: dir.clone(), apart: " (conflicted copy)" };
+        let event = Component { name: "VEVENT".into(), properties: vec![property("UID", "kept"), property("DTSTART", "20261226T100000")], components: Vec::new() };
+        Local::open(folder()).change(|calendar| calendar.components.push(event)).unwrap();
+        std::fs::rename(dir.join(FILE), dir.join(format!(".{FILE}.00000000000000ab.glance-was"))).unwrap();
+        std::fs::write(dir.join(format!(".{FILE}.00000000000000ab.glance-writing")), "half").unwrap();
+        assert_eq!(Local::open(folder()).calendar().components.len(), 1);
+        assert!(dir.join(FILE).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
