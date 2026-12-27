@@ -192,10 +192,16 @@ fn keep_told(given: &[u8], plan: Option<String>, folder: &Path, now: u64) {
 }
 
 /// The status line it took the place of, as it was in Claude Code's settings (its JSON as written there; none where
-/// there was none).
+/// there was none), and what was written in its place.
 #[derive(serde::Serialize, Deserialize)]
 struct Replaced {
     value: Option<String>,
+    /// The line written, as it was written, and the settings it was written in (none: a Glance before 0.5.14 kept this,
+    /// which did not say).
+    #[serde(default)]
+    ours: Option<String>,
+    #[serde(default)]
+    file: Option<PathBuf>,
 }
 
 /// The command of the status line it took the place of, where there was one.
@@ -296,10 +302,11 @@ fn settings_file() -> Option<PathBuf> {
     Some(dir.join("settings.json"))
 }
 
-/// In a test, one in a folder of the test process's own (a test never reads or writes the user's).
+/// In a test, one in a folder of the test process's own (a test never reads or writes the user's), or where the test says
+/// Claude Code keeps it.
 #[cfg(test)]
 fn settings_file() -> Option<PathBuf> {
-    Some(crate::test_path("claude").join("settings.json"))
+    Some(tests::ELSEWHERE.with_borrow(|elsewhere| elsewhere.clone()).unwrap_or_else(|| crate::test_path("claude")).join("settings.json"))
 }
 
 /// Whether Claude Code has Git Bash to run its status line with (as it finds it: where `CLAUDE_CODE_GIT_BASH_PATH`
@@ -325,9 +332,52 @@ fn command_for(exe: &Path, git_bash: bool) -> String {
     }
 }
 
-/// Whether a status line's setting (its JSON) is this one.
-fn is_ours(value: &str) -> bool {
-    command_of(value).is_some_and(|command| command.contains(&format!(" {ASKED}")) && command.to_lowercase().contains("glance"))
+/// Whether `command` is, word for word, a line a Glance before 0.5.14 wrote (they did not keep what they wrote): the path of
+/// its program as `command_for` writes it, for either shell.
+fn older_wrote(command: &str) -> bool {
+    let Some(run) = command.strip_suffix(ASKED).and_then(|run| run.strip_suffix(' ')) else { return false };
+    // (The path in it, however it is quoted: written again it is the same, or the line is not one path.)
+    let unquoted = |run: &str, quote: &str| Some(run.strip_prefix('\'')?.strip_suffix('\'')?.replace(quote, "'"));
+    let path = match run.strip_prefix("& ") {
+        Some(run) => unquoted(run, "''"),
+        None if run.starts_with('\'') => unquoted(run, r"'\''"),
+        None => Some(run.to_string()),
+    };
+    path.is_some_and(|path| {
+        let program = Path::new(&path);
+        let whole = path.starts_with("//") || path.as_bytes().get(1..3) == Some(b":/".as_slice());
+        whole && !path.contains('\\') && program.file_name().is_some_and(|name| name.eq_ignore_ascii_case("glance.exe")) && [true, false].iter().any(|bash| command_for(program, *bash) == command)
+    })
+}
+
+/// Whose a status line is, as it is found in Claude Code's settings (see `whose`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Whose {
+    /// The one Glance wrote, word for word.
+    Ours,
+    /// Not that one, and it runs a Glance: one the user made of it, or another Glance's.
+    RunsGlance,
+    Anothers,
+}
+
+/// Whose the status line of the setting `value` (its JSON) is, `replaced` being what is kept: asked before anything is
+/// written over it, or taken out. Only one Glance wrote, word for word, is its own: the one kept, one that runs this program
+/// as it writes it (the power gone before it was kept), or, kept by a Glance that did not say, one as those wrote it.
+fn whose(value: &str, replaced: Option<&Replaced>) -> Whose {
+    let Some(command) = command_of(value) else { return Whose::Anothers };
+    let wrote = replaced.and_then(|replaced| replaced.ours.as_deref()).and_then(command_of);
+    let is_kept = match &wrote {
+        Some(wrote) => *wrote == command,
+        None => replaced.is_some() && older_wrote(&command),
+    };
+    let runs_this = || std::env::current_exe().is_ok_and(|exe| [true, false].iter().any(|bash| command_for(&exe, *bash) == command));
+    if is_kept || runs_this() {
+        Whose::Ours
+    } else if command.contains(&format!(" {ASKED}")) && command.to_lowercase().contains("glance") || wrote.is_some_and(|wrote| command.contains(&wrote)) {
+        Whose::RunsGlance
+    } else {
+        Whose::Anothers
+    }
 }
 
 /// How it stands in Claude Code's settings.
@@ -339,6 +389,11 @@ pub enum Standing {
     In,
 }
 
+/// What it took the place of, and what it wrote there: none where it is no status line by its own doing.
+fn replaced() -> Result<Option<Replaced>, String> {
+    crate::kept::json(&folder().join(REPLACED)).map_err(|error| error.to_string())
+}
+
 /// How it stands in Claude Code's settings now.
 pub fn standing() -> Standing {
     let Some(file) = settings_file() else { return Standing::NoClaude };
@@ -346,23 +401,24 @@ pub fn standing() -> Standing {
         return Standing::NoClaude;
     }
     let text = std::fs::read_to_string(&file).unwrap_or_default();
-    match members(&text).and_then(|(members, _)| members.into_iter().find(|member| member.key == KEY)) {
-        Some(member) if is_ours(&text[member.value.clone()]) => Standing::In,
-        _ => Standing::Out,
+    let line = members(&text).and_then(|(members, _)| members.into_iter().find(|member| member.key == KEY));
+    match line.map(|line| whose(&text[line.value], replaced().ok().flatten().as_ref())) {
+        Some(Whose::Ours | Whose::RunsGlance) => Standing::In,
+        Some(Whose::Anothers) | None => Standing::Out,
     }
 }
 
 /// Claude Code's settings brought to the Claude source's switch, `on`, as it is switched (by the user, or on as Claude
 /// Code is first found): Glance its status
-/// line, where Claude Code is on this PC, switched on; taken out, the one it took the place of put back, switched off.
+/// line, where Claude Code is on this PC, switched on (as it runs now, where its program was elsewhere); taken out, the one it took the place of put back, switched off.
 /// How it stands then, or why its settings could not be written. (Changed by another as they were written, done again
 /// from what they are then, a few times.)
 pub fn follow(on: bool) -> Result<Standing, String> {
     for _ in 0..TRIES {
         let done = match (on, standing()) {
             (false, _) => take_out_once(),
-            (true, Standing::Out) => put_in(),
-            (true, Standing::In | Standing::NoClaude) => Ok(()),
+            (true, Standing::Out | Standing::In) => put_in(),
+            (true, Standing::NoClaude) => Ok(()),
         };
         match done {
             Ok(()) => return Ok(standing()),
@@ -406,18 +462,33 @@ fn read_settings(file: &Path) -> Result<Option<String>, String> {
     }
 }
 
+/// `file` where it is, where it, or a folder of its path, is a link.
+fn real(file: PathBuf) -> PathBuf {
+    std::fs::canonicalize(&file).unwrap_or(file)
+}
+
+/// The settings that may hold the line `replaced` is kept of: those it was written in, and those Claude Code keeps now
+/// (another folder since, with the line in it where the folder was moved, or copied).
+fn places(replaced: Option<&Replaced>) -> Vec<PathBuf> {
+    let mut places: Vec<PathBuf> = replaced.and_then(|replaced| replaced.file.clone()).into_iter().chain(settings_file()).map(real).collect();
+    places.dedup();
+    places
+}
+
 /// Whether `text` is JSON as Claude Code reads its settings (a byte-order mark before it, as some editors write).
 fn is_json(text: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(text.strip_prefix('\u{feff}').unwrap_or(text)).is_ok()
 }
 
-/// Puts it in Claude Code's settings as its status line, what was there kept to be passed on and put back. Settings
-/// that are not JSON are not written: what they hold would be lost, and could not be put back.
+/// Puts it in Claude Code's settings as its status line, what was there kept to be passed on and put back. There already and
+/// written otherwise, as by its program from where it was before, it is written anew, and what it took the place of stays
+/// what it is. (One the user made of it stays as they made it, and so does another Glance's: run from it, Glance would pass on
+/// to itself.) Settings that are not JSON are not written: what they hold would be lost, and could not be put back.
 fn put_in() -> Result<(), Unwritten> {
     let exe = std::env::current_exe().map_err(|error| error.to_string())?;
-    let file = settings_file().ok_or("no settings folder")?;
     // (Written where it is, where it is a link.)
-    let file = std::fs::canonicalize(&file).unwrap_or(file);
+    let file = real(settings_file().ok_or("no settings folder")?);
+    let replaced = replaced()?;
     let was = read_settings(&file)?;
     let text = was.clone().unwrap_or_else(|| "{}\n".to_string());
     if !is_json(&text) {
@@ -425,16 +496,39 @@ fn put_in() -> Result<(), Unwritten> {
     }
     let (members, _) = members(&text).ok_or("its settings are not a JSON object")?;
     let had = members.iter().find(|member| member.key == KEY).map(|member| text[member.value.clone()].to_string());
-    if had.as_deref().is_some_and(is_ours) {
+    let is_in = match had.as_deref().map(|had| whose(had, replaced.as_ref())) {
+        Some(Whose::RunsGlance) => return Ok(()),
+        Some(Whose::Ours) => true,
+        Some(Whose::Anothers) | None => false,
+    };
+    // (Claude Code keeps its settings elsewhere now: what was put in those before is given back there first. What is kept is
+    // of the line here, where that went with them.)
+    let before = replaced.as_ref().and_then(|replaced| replaced.file.clone()).map(real).filter(|before| *before != file);
+    match &before {
+        Some(before) if is_in => _ = give_back(before, replaced.as_ref())?,
+        Some(_) => take_out_once()?,
+        None => {}
+    }
+    let runs = command_for(&exe, git_bash());
+    let is_as_it_runs = is_in && had.as_deref().and_then(command_of).as_ref() == Some(&runs);
+    if is_as_it_runs && replaced.as_ref().is_some_and(|replaced| replaced.ours.as_deref().and_then(command_of).as_ref() == Some(&runs) && replaced.file.as_ref() == Some(&file)) {
         return Ok(());
     }
-    let ours = ours_from(had.as_deref(), &command_for(&exe, git_bash()));
+    let value = if is_in { replaced.and_then(|replaced| replaced.value) } else { had.clone() };
+    let ours = if is_as_it_runs { had.unwrap_or_default() } else { ours_from(had.as_deref(), &runs) };
     let written = with_member(&text, KEY, Some(&ours)).ok_or("its settings could not be written")?;
     let folder = folder();
     std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
-    // (What was there kept first: the status line is never left without it.)
-    super::write_whole(&folder, REPLACED, &serde_json::to_vec(&Replaced { value: had }).unwrap_or_default()).map_err(|error| error.to_string())?;
-    write_settings(&file, was.as_deref(), &written)
+    let keeps = || super::write_whole(&folder, REPLACED, &serde_json::to_vec(&Replaced { value: value.clone(), ours: Some(ours.clone()), file: Some(file.clone()) }).unwrap_or_default()).map_err(|error| Unwritten::Failed(error.to_string()));
+    // (What was there kept first: the status line is never left without it. One written anew is known by what is kept of the
+    // one before till it is written, and as this program's after.)
+    if !is_in {
+        keeps()?;
+    }
+    if !is_as_it_runs {
+        write_settings(&file, was.as_deref(), &written)?;
+    }
+    if is_in { keeps() } else { Ok(()) }
 }
 
 /// Takes it out of Claude Code's settings, the status line it took the place of put back (where another has not taken
@@ -450,24 +544,44 @@ pub fn take_out() -> Result<(), String> {
     Err(CHANGING.into())
 }
 
-/// As `take_out`, once. Its settings not read (but where there are none), or what it took the place of there and not to
-/// be read now, all stays as it is, to be put back as they are.
+/// As `take_out`, once. Its settings not read (but where there are none), what it took the place of there and not to be read
+/// now, or a line there that runs a Glance and is not the one written, that stays as it is, and so does what is kept, which
+/// such a line passes on to.
 fn take_out_once() -> Result<(), Unwritten> {
-    let folder = folder();
-    let replaced: Option<Replaced> = crate::kept::json(&folder.join(REPLACED)).map_err(|error| error.to_string())?;
-    let file = settings_file().ok_or("no settings folder")?;
-    let file = std::fs::canonicalize(&file).unwrap_or(file);
-    if let Some(text) = read_settings(&file)? {
-        let (members, _) = members(&text).ok_or("its settings are not a JSON object")?;
-        if members.iter().any(|member| member.key == KEY && is_ours(&text[member.value.clone()])) {
-            let back = replaced.and_then(|replaced| replaced.value);
-            let written = with_member(&text, KEY, back.as_deref()).ok_or("its settings could not be written")?;
-            write_settings(&file, Some(&text), &written)?;
-        }
+    let replaced = replaced()?;
+    let places = places(replaced.as_ref());
+    if places.is_empty() {
+        return Err("no settings folder".into());
     }
+    let mut left = false;
+    for file in places {
+        left |= !give_back(&file, replaced.as_ref())?;
+    }
+    if left {
+        return Err("the status line there runs Glance and is not the one Glance wrote".into());
+    }
+    let folder = folder();
     let _ = std::fs::remove_file(folder.join(REPLACED));
     let _ = std::fs::remove_file(folder.join(LIMITS));
     Ok(())
+}
+
+/// What it took the place of put back in the settings at `file`, where the line there is the one it wrote. False where the
+/// line there runs a Glance and is not that one: it is left.
+fn give_back(file: &Path, replaced: Option<&Replaced>) -> Result<bool, Unwritten> {
+    let Some(text) = read_settings(file)? else { return Ok(true) };
+    let (members, _) = members(&text).ok_or("its settings are not a JSON object")?;
+    let Some(there) = members.iter().find(|member| member.key == KEY).map(|member| &text[member.value.clone()]) else { return Ok(true) };
+    match whose(there, replaced) {
+        Whose::Anothers => Ok(true),
+        Whose::RunsGlance => Ok(false),
+        Whose::Ours => {
+            let back = replaced.and_then(|replaced| replaced.value.as_deref());
+            let written = with_member(&text, KEY, back).ok_or("its settings could not be written")?;
+            write_settings(file, Some(&text), &written)?;
+            Ok(true)
+        }
+    }
 }
 
 /// Its status line's setting, written as the setting there was writes it (another's padding and how often it is run
@@ -772,8 +886,6 @@ mod tests {
         if let Some(bash) = bash {
             assert_eq!(pass_on(&bash, &command_for(odd, true), b"{}"), 127);
         }
-        assert!(is_ours(r#"{"type":"command","command":"D:/Glance/glance.exe --statusline"}"#));
-        assert!(!is_ours(r#"{"type":"command","command":"bash -c 'node hud.js'"}"#));
         assert_eq!(command_of(r#"{"type":"command","command":"bash -c 'node \"hud.js\"'"}"#).as_deref(), Some("bash -c 'node \"hud.js\"'"));
     }
 
@@ -864,6 +976,100 @@ mod tests {
         std::fs::rename(&aside, &kept).unwrap();
         assert_eq!(follow(false), Ok(Standing::Out));
         assert_eq!(std::fs::read_to_string(&file).unwrap(), text, "the user's own put back");
+        a_line_the_user_made_of_it_is_left(&dir);
+        its_folder_may_change(&dir);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    thread_local! {
+        /// The folder Claude Code keeps its settings in, where it is another than the test's first.
+        pub(super) static ELSEWHERE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    }
+
+    const MINE: &str = "{\"statusLine\": {\"type\": \"command\", \"command\": \"mine\"}}\n";
+
+    /// As a Glance before 0.5.14 kept what it took the place of.
+    fn kept_by_an_older() {
+        std::fs::write(folder().join(REPLACED), r#"{"value":"{\"type\": \"command\", \"command\": \"mine\"}"}"#).unwrap();
+    }
+
+    /// A line the user made of Glance's is theirs, whether what Glance wrote was kept (it is not the same) or not (no Glance
+    /// wrote such a one): nothing is written over it, or taken out of it, and what it took the place of is kept, as the line
+    /// passes on to that still. (Part of the test above, whose files these are.)
+    fn a_line_the_user_made_of_it_is_left(dir: &Path) {
+        let file = dir.join("settings.json");
+        let text = || std::fs::read_to_string(&file).unwrap();
+        for older in [false, true] {
+            std::fs::write(&file, MINE).unwrap();
+            assert_eq!(follow(true), Ok(Standing::In));
+            if older {
+                kept_by_an_older();
+            }
+            let wrote = text();
+            // (Named as Glance is: this test's program is called as its crate is.)
+            let made = wrote.replace(ASKED, &format!("{ASKED} | glance-filter"));
+            std::fs::write(&file, &made).unwrap();
+            let kept = std::fs::read(folder().join(REPLACED)).unwrap();
+            assert_eq!(follow(true), Ok(Standing::In));
+            assert!(follow(false).is_err() && take_out().is_err(), "told that it is not taken out");
+            assert_eq!((text(), std::fs::read(folder().join(REPLACED)).unwrap(), standing()), (made, kept, Standing::In));
+            std::fs::write(&file, wrote).unwrap();
+            assert_eq!((follow(false), text().as_str()), (Ok(Standing::Out), MINE));
+        }
+        // One an older Glance wrote from where its program was then: known, written anew as it runs now, and given back.
+        let older = "{\"statusLine\": {\"type\": \"command\", \"command\": \"C:/Old/glance.exe --statusline\"}}\n";
+        for on_first in [true, false] {
+            kept_by_an_older();
+            std::fs::write(&file, older).unwrap();
+            if on_first {
+                assert_eq!((follow(true), replaced_command(&folder()).as_deref()), (Ok(Standing::In), Some("mine")));
+                assert!(!text().contains("C:/Old/"), "{}", text());
+            }
+            assert_eq!(follow(false), Ok(Standing::Out));
+            assert!(text().contains("mine") && !text().contains(ASKED), "{}", text());
+        }
+        // Another Glance's, nothing kept of it here: left.
+        std::fs::write(&file, older).unwrap();
+        assert!(follow(true) == Ok(Standing::In) && follow(false).is_err() && text() == older);
+    }
+
+    /// Claude Code keeping its settings in another folder since: with the line gone there, what it took the place of goes with
+    /// it; without it, the settings before are given back what they had, and the new ones' own line is kept.
+    fn its_folder_may_change(dir: &Path) {
+        let (file, there) = (dir.join("settings.json"), dir.join("elsewhere"));
+        std::fs::create_dir_all(&there).unwrap();
+        let (moved, theirs) = (there.join("settings.json"), MINE.replace("mine", "theirs"));
+        let text = |file: &Path| std::fs::read_to_string(file).unwrap();
+        for (goes_with_it, on) in [(true, true), (true, false), (false, true), (false, false)] {
+            std::fs::write(&file, MINE).unwrap();
+            assert_eq!(follow(true), Ok(Standing::In));
+            match goes_with_it {
+                true => std::fs::rename(&file, &moved).unwrap(),
+                false => std::fs::write(&moved, &theirs).unwrap(),
+            }
+            ELSEWHERE.set(Some(there.clone()));
+            if on {
+                assert_eq!((follow(true), replaced_command(&folder()).as_deref()), (Ok(Standing::In), Some(if goes_with_it { "mine" } else { "theirs" })));
+            }
+            assert_eq!(follow(false), Ok(Standing::Out));
+            assert_eq!(text(&moved), if goes_with_it { MINE } else { &theirs }, "{goes_with_it} {on}");
+            assert!(goes_with_it || text(&file) == MINE, "{on}");
+            ELSEWHERE.set(None);
+        }
+    }
+
+    /// The lines the Glances before wrote, as each shell took them, and none made otherwise.
+    #[test]
+    fn the_lines_older_ones_wrote_are_known_word_for_word() {
+        for wrote in ["D:/Glance/glance.exe --statusline", "//pc/share/Glance.exe --statusline", "'C:/Program Files/Glance/glance.exe' --statusline", "& 'C:/Program Files/Glance/glance.exe' --statusline", r"'C:/Users/O'\''Neil/glance.exe' --statusline", "& 'C:/Users/O''Neil/glance.exe' --statusline"] {
+            assert!(older_wrote(wrote), "{wrote}");
+        }
+        for made in [
+            "D:/Glance/glance.exe --statusline | mine", "D:/Glance/glance.exe  --statusline", "mine; D:/Glance/glance.exe --statusline", r"D:\Glance\glance.exe --statusline", "'D:/Glance/glance.exe' --statusline",
+            "& D:/Glance/glance.exe --statusline", "'C:/Program Files/Glance/glance.exe' --statusline; echo 'x' --statusline", "'C:/a b/x' 'C:/glance.exe' --statusline", "D:/hud-for-glance.exe --statusline", "glance.exe --statusline",
+            "'C:/Users/O'Neil/glance.exe' --statusline", "bash -c 'node hud.js'",
+        ] {
+            assert!(!older_wrote(made), "{made}");
+        }
     }
 }

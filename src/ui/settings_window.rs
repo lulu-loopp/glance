@@ -7224,7 +7224,7 @@ impl Ui {
         let p = |zh, en| pick(self.lang, zh, en).to_string();
         match (self.claude_failed, self.claude_limits, self.module_on(crate::ai::statusline::SOURCE)) {
             (Some(true), _, _) => p("未能写入 Claude Code 的设置文件，额度未接入", "Couldn't write Claude Code's settings. Limits not connected"),
-            (Some(false), _, _) => p("未能写入 Claude Code 的设置文件，原有的状态栏未恢复", "Couldn't write Claude Code's settings. Its status line wasn't put back"),
+            (Some(false), _, _) => p("Claude Code 的状态栏仍在使用 Glance，原有的状态栏未恢复", "Claude Code's status line still uses Glance. The earlier one wasn't put back"),
             (None, Standing::NoClaude, _) => p("来自 Claude Code", "From Claude Code"),
             (None, Standing::In, _) => p("来自 Claude Code。额度通过其状态栏读取", "From Claude Code. Limits are read through its status line"),
             (None, Standing::Out, true) => p("来自 Claude Code。关闭后再次开启，即可通过其状态栏读取额度", "From Claude Code. Turn it off and on again to read limits through its status line"),
