@@ -117,8 +117,8 @@ pub struct Config {
     /// each as it is to be put back: one that ends before it has put them
     /// back does so when it next starts.
     pub darkened: Vec<crate::display::Darkened>,
-    /// The monitors (by name) that went from Windows once they were turned off by themselves (see `display::put_out`):
-    /// covered in black from then on, never turned off so again.
+    /// The monitors (by name) that went from Windows once they were turned off by themselves (see `display::put_out`), or
+    /// lit up again nobody having asked them to: covered in black from then on, never turned off so again.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub gone_when_off: Vec<String>,
     /// Night, while this helper has it on, as it is to be ended: one that ends before it has ended it has it ended
