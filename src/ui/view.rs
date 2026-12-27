@@ -529,7 +529,7 @@ impl Hit {
     /// Whether a press on it does something of its own (and so moves nothing): the process list and the threads'
     /// cells only scroll and show, under the wheel and the pointer.
     pub fn takes_press(self) -> bool {
-        !matches!(self, Hit::List(..) | Hit::Thread(_) | Hit::Port(_) | Hit::Station | Hit::AppsArea | Hit::FoldersArea | Hit::Shortened | Hit::Pictured | Hit::AppSlot(_) | Hit::Todo(TodoHit::Row(..)) | Hit::AiSlot(_) | Hit::AiPages(..) | Hit::Choice(..) | Hit::PcNamed)
+        !matches!(self, Hit::List(..) | Hit::Thread(_) | Hit::Port(_) | Hit::Station | Hit::AppsArea | Hit::FoldersArea | Hit::Shortened | Hit::Pictured | Hit::AppSlot(_) | Hit::Todo(TodoHit::Row(..) | TodoHit::Problem) | Hit::AiSlot(_) | Hit::AiPages(..) | Hit::Choice(..) | Hit::PcNamed)
     }
 
     /// Whether it is lit as the pointer is over it, in a panel and in a widget alike: all but a list's rows and its bar,
@@ -540,7 +540,7 @@ impl Hit {
 
     /// Whether a card tells of it beside the window it is drawn in as the pointer rests on it (see `ui::hover_card`).
     pub fn carded(self) -> bool {
-        matches!(self, Hit::AiSlot(_) | Hit::Folder(_) | Hit::Port(_) | Hit::Weather | Hit::Stop | Hit::Calendar(calendar::CalendarHit::Event(_) | calendar::CalendarHit::Problem | calendar::CalendarHit::Day(_)))
+        matches!(self, Hit::AiSlot(_) | Hit::Folder(_) | Hit::Port(_) | Hit::Weather | Hit::Stop | Hit::Todo(TodoHit::Problem) | Hit::Calendar(calendar::CalendarHit::Event(_) | calendar::CalendarHit::Problem | calendar::CalendarHit::Day(_)))
     }
 
     /// The track it is, where it is one dragged along.
@@ -5967,7 +5967,7 @@ fn paint_lane(frame: &dyn Canvas, scene: &Scene, lane: &Lane, area: Rect, (grow,
                 paint_plot(frame, scene, ink, plot, plot_left, y + gap, plot_width, height - gap, hits);
             }
             (_, Pass::Plots) => {}
-            (Block::Head { title, device, .. }, Pass::Content) if lane.id == "todo" => todo::paint_head(frame, scene, (left, y, width), title, device, hits),
+            (Block::Head { title, device, aside_hot, .. }, Pass::Content) if lane.id == "todo" => todo::paint_head(frame, scene, (left, y, width), (title, device, *aside_hot), hits),
             (Block::Todo { lane, tall }, Pass::Content) => todo::paint(frame, scene, (left, y, width), pad_x, lane, *tall + spare, hits),
             (Block::Head { title, .. }, Pass::Content) if lane.id == "calendar" => {
                 let shown = lane.blocks.iter().find_map(|block| match block {

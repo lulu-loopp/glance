@@ -405,6 +405,7 @@ fn told(scene: &Scene, hit: Hit, there: Option<&Vec<crate::folders::Folder>>) ->
         },
         Hit::Port(key) => view::ports::card(scene, key),
         Hit::Calendar(view::calendar::CalendarHit::Event(key)) => view::calendar::card(scene, key),
+        Hit::Todo(view::TodoHit::Problem) => view::todo::problem_card(scene),
         Hit::Calendar(view::calendar::CalendarHit::Problem) => view::calendar::problem_card(scene),
         Hit::Calendar(view::calendar::CalendarHit::Day(number)) => view::calendar::day_card(scene, number),
         _ => None,

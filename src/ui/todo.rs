@@ -124,7 +124,7 @@ pub fn pressed(hit: TodoHit) -> Act {
         TodoHit::Field | TodoHit::Add => Act::Write,
         TodoHit::FieldDue => Act::Pick(PickFor::Field),
         TodoHit::Words(n, key) => item_at(&list, n as usize, key).filter(|item| !item.done).map_or(Act::Nothing, |item| Act::Edit(n as usize, item)),
-        TodoHit::Row(..) => Act::Nothing,
+        TodoHit::Row(..) | TodoHit::Problem => Act::Nothing,
     }
 }
 
@@ -323,10 +323,7 @@ pub fn edit(window: &super::window::Window, n: usize, item: Item, caret: usize) 
 fn keep_edit() {
     let Some(edit) = WRITING.with_borrow_mut(|writing| writing.as_mut().and_then(|writing| writing.edit.take())) else { return };
     if let Some(item) = edited(&edit.item, &edit.typing.string(), Day::today()) {
-        crate::todo::change_item(edit.n, &edit.item, |list, n| {
-            list.set_text(n, item.text);
-            list.set_due(n, item.due);
-        });
+        crate::todo::rewrite(edit.n, &edit.item, item);
     }
 }
 

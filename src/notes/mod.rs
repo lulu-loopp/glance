@@ -11,16 +11,17 @@ pub mod store;
 
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Devices::DeviceAndDriverInstallation::HCMNOTIFICATION;
 
+use crate::todo::{but_todo, Reading};
 pub use store::{Colour, Folder, Note, Written};
 
 /// How often the folder is looked for while neither it nor any folder above it is there (its drive gone): nothing
 /// to be told of by then.
 const LOOKED_FOR_EVERY: Duration = Duration::from_secs(5);
 
-static SHOWN: Mutex<Option<Arc<Vec<Note>>>> = Mutex::new(None);
+static SHOWN: Mutex<Option<Reading>> = Mutex::new(None);
 /// The same, but the to-do note (see `listed`).
 static LISTED: Mutex<Option<Arc<Vec<Note>>>> = Mutex::new(None);
 static TOLD: OnceLock<Box<dyn Fn() + Send + Sync>> = OnceLock::new();
@@ -100,9 +101,14 @@ thread_local! {
 
 /// The notes, the last written first (none till first read).
 pub fn shown() -> Arc<Vec<Note>> {
+    read_last().notes
+}
+
+/// The same, with when they were read.
+pub fn read_last() -> Reading {
     #[cfg(any(test, feature = "studio"))]
-    if let Some((pretended, _)) = PRETENDED.with(|pretended| pretended.borrow().clone()) {
-        return pretended;
+    if let Some((notes, _)) = PRETENDED.with(|pretended| pretended.borrow().clone()) {
+        return Reading { notes, begun: Some(Instant::now()) };
     }
     SHOWN.lock().unwrap().clone().unwrap_or_default()
 }
@@ -119,12 +125,6 @@ pub fn listed() -> Arc<Vec<Note>> {
         return pretended;
     }
     LISTED.lock().unwrap().clone().unwrap_or_default()
-}
-
-/// `notes` but the to-do note.
-fn but_todo(notes: &[Note]) -> Vec<Note> {
-    let todo = crate::todo::note_of(notes).map(|note| note.name.clone());
-    notes.iter().filter(|note| Some(&note.name) != todo.as_ref()).cloned().collect()
 }
 
 static NUMBERS: crate::numbered::Numbered = crate::numbered::Numbered::new();
@@ -151,6 +151,11 @@ pub fn pretend(notes: Vec<Note>) {
 pub fn folder() -> Folder {
     let chosen = crate::app().settings.lock().unwrap().notes_folder.clone();
     folder_at(chosen.unwrap_or_else(|| default_folder(crate::update::language())))
+}
+
+/// Where what was written and cannot be kept in the notes' folder is put as Glance goes, beside its settings.
+pub fn aside() -> PathBuf {
+    crate::settings::config_dir().join("unsaved notes")
 }
 
 /// The notes' folder at `path`, a conflict's copy called as the language shown says.
@@ -261,12 +266,21 @@ fn follow() {
         if !watched.as_ref().is_some_and(|watch| nearest.as_deref().is_some_and(|nearest| watch.follows(nearest))) {
             watched = nearest.and_then(|path| Watch::start(path, &folder.path));
         }
+        let begun = Some(Instant::now());
         let notes = folder.notes();
         let now: Vec<(String, store::Stamp, Colour)> = notes.iter().map(|note| (note.name.clone(), note.stamp, note.colour)).collect();
-        if now != held || SHOWN.lock().unwrap().is_none() {
-            held = now;
-            *LISTED.lock().unwrap() = Some(Arc::new(but_todo(&notes)));
-            *SHOWN.lock().unwrap() = Some(Arc::new(notes));
+        let others = now != held || SHOWN.lock().unwrap().is_none();
+        // (The to-dos may be others though the notes are not: what was read as they were written here is not taken for them.)
+        let todos = crate::todo::TODOS.others_with(|| {
+            if others {
+                held = now;
+                *LISTED.lock().unwrap() = Some(Arc::new(but_todo(&notes)));
+                *SHOWN.lock().unwrap() = Some(Reading { notes: Arc::new(notes), begun });
+            } else if let Some(shown) = SHOWN.lock().unwrap().as_mut() {
+                shown.begun = begun;
+            }
+        });
+        if others || todos {
             if let Some(told) = TOLD.get() {
                 told();
             }

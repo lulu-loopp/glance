@@ -55,6 +55,8 @@ pub enum TodoHit {
     Add,
     Done,
     Clear,
+    /// The red dot in the head: what was changed is not saved (see `problem_card`).
+    Problem,
 }
 
 impl TodoHit {
@@ -469,7 +471,7 @@ pub(super) fn todo_lane(full: bool, lang: Lang) -> Vec<Block> {
         0 => String::new(),
         n => n.to_string(),
     };
-    let head = head(lang.pick("待办", "To-do"), count, "", false);
+    let head = head(lang.pick("待办", "To-do"), count, "", crate::todo::unsaved());
     if full {
         return vec![head, Block::Todo { lane: TodoLane { undone, done, open: OPEN.with(std::cell::Cell::get), field: Some(Field::default()), moving, edit: None }, tall: TODO_TALL }];
     }
@@ -517,8 +519,15 @@ pub(super) fn height(lane: &TodoLane, tall: f32) -> f32 {
     SHELF_GAP + if lane.field.is_some() { FIELD + FIELD_GAP } else { 0.0 } + tall
 }
 
-/// The to-dos' head: its title, how many are left, and the plus that adds one (the field taken to write in).
-pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), title: &str, count: &str, hits: &mut Vec<HitBox>) {
+/// What the card of the red dot in the head says: what was changed is not saved, and what is to be done.
+pub fn problem_card(scene: &Scene) -> Option<Lane> {
+    let says = scene.lang.pick("请检查便签文件夹，稍后将再次尝试", "Check the notes folder. Glance will try again").to_string();
+    crate::todo::unsaved().then(|| super::calendar::told_card("todo", scene.lang.pick("待办未能保存", "To-dos not saved").to_string(), vec![(Icon::Info, None, says)], scene.theme.ink("todo")))
+}
+
+/// The to-dos' head: its title, how many are left, and the plus that adds one (the field taken to write in). What was
+/// changed not saved (`unsaved`), a red dot before it, told of by its card.
+pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f32, f32, f32), (title, count, unsaved): (&str, &str, bool), hits: &mut Vec<HitBox>) {
     let theme = scene.theme;
     let title_width = frame.measure(title, theme.title);
     let row = y + (HEAD - theme.title.size) / 2.0 - 1.0;
@@ -526,6 +535,12 @@ pub(super) fn paint_head(frame: &dyn Canvas, scene: &Scene, (left, y, width): (f
     frame.text(count, theme.small, theme.text3, left + title_width + 8.0, row + 1.0, width, Align::Start);
     let button = y + (HEAD - MEDIA_ROW) / 2.0;
     pressed(frame, scene, hits, Hit::Todo(TodoHit::Add), Icon::Add, left + width - MEDIA_ROW, button, false);
+    if unsaved {
+        let x = left + width - 2.0 * MEDIA_ROW;
+        frame.icon(Icon::SquareCheck, Point { x: x + MEDIA_ROW / 2.0, y: button + MEDIA_ROW / 2.0 }, 15.0, theme.text2);
+        frame.fill_circle(theme.signal, Point { x: x + MEDIA_ROW / 2.0 + 6.0, y: button + MEDIA_ROW / 2.0 - 6.0 }, 3.5);
+        hits.push((x, button, MEDIA_ROW, MEDIA_ROW, Hit::Todo(TodoHit::Problem)));
+    }
 }
 
 /// The field and the items, from (`left`, `y`), `width` across (`pad` in from the lane's edges), in a list room `tall`

@@ -8,6 +8,12 @@
 //! The to-do note is not among the notes listed (see `notes::listed`): notes are notes, to-dos are to-dos.
 
 use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::notes::store::Stamp;
+use crate::notes::{Folder, Note, Written};
 
 /// The names the to-do note goes by, in each language: the first of them in the folder is the one.
 pub const NAMES: [&str; 2] = ["待办.md", "To-do.md"];
@@ -487,9 +493,49 @@ fn time_in(text: &str) -> Option<(usize, usize, (u32, u32))> {
     Some((from, to, clock(&text[from..to])?))
 }
 
+/// How long after the note could not be written it is tried again (or as another change is made).
+const AGAIN: Duration = Duration::from_secs(5);
+
 /// The to-do note among `notes`: the first of its names there (see `NAMES`).
-pub fn note_of(notes: &[crate::notes::Note]) -> Option<&crate::notes::Note> {
+pub fn note_of(notes: &[Note]) -> Option<&Note> {
     NAMES.iter().find_map(|name| notes.iter().find(|note| note.name.eq_ignore_ascii_case(name)))
+}
+
+/// `notes` but the to-do note.
+pub fn but_todo(notes: &[Note]) -> Vec<Note> {
+    let todo = note_of(notes).map(|note| note.name.clone());
+    notes.iter().filter(|note| Some(&note.name) != todo.as_ref()).cloned().collect()
+}
+
+/// The notes as they were read, and when that reading of them was begun (none: they never were yet).
+#[derive(Clone, Default)]
+pub struct Reading {
+    pub notes: Arc<Vec<Note>>,
+    pub begun: Option<Instant>,
+}
+
+/// Where the to-do note is, as the program that follows the notes' folder has it.
+pub trait Within: Sync {
+    /// The notes as they were read last.
+    fn notes(&self) -> Reading;
+
+    /// The folder it is written in, now.
+    fn folder(&self) -> Folder;
+
+    /// What a to-do note begun now is called (one of `NAMES`).
+    fn name(&self) -> &'static str;
+
+    /// The folder was written to: it is to be read again.
+    fn written(&self);
+}
+
+/// The to-dos of the notes' folder.
+pub struct Todos {
+    within: &'static dyn Within,
+    state: Mutex<State>,
+    write: Condvar,
+    /// Told as a write is over, however it went.
+    wrote: Condvar,
 }
 
 /// The items as they are now, and the note as Glance last read or wrote it: a change made here shows at once, and is
@@ -500,29 +546,32 @@ struct State {
     name: Option<String>,
     list: List,
     /// Its file as last read or written here (none: never, or it was gone).
-    stamp: Option<crate::notes::store::Stamp>,
+    stamp: Option<Stamp>,
     /// The note as the notes read last had it, as it was last looked at (none: not there): what they read is taken only
     /// as it changes (written here, they still have it as it was, till they are read again).
-    seen: Option<(String, crate::notes::store::Stamp)>,
+    seen: Option<(String, Stamp)>,
+    /// When the note was last written here. What was read from before then may be the note as it was before, however late
+    /// that is told.
+    wrote: Option<Instant>,
     /// How many changes were made here, and how many of them have been written.
     made: u64,
     written: u64,
+    /// Which of them the last write was of, where it failed: what is made here is on no disk yet, and is written again (see
+    /// `AGAIN`).
+    failed: Option<u64>,
     /// Where each item ticked here was among those not done, to go back there unticked (see `List::tick`).
     was: Vec<(Item, usize)>,
 }
 
-static STATE: std::sync::Mutex<State> = std::sync::Mutex::new(State { name: None, list: List { lines: Vec::new(), ended: false }, stamp: None, seen: None, made: 0, written: 0, was: Vec::new() });
-static WRITE: std::sync::Condvar = std::sync::Condvar::new();
-
 impl State {
     /// As the folder was last read: the note there taken, where the notes read changed since last looked at, it is not
-    /// as last read or written here, and nothing made here waits to be written. Gone from the folder: no items.
-    fn follow(&mut self) {
-        if self.made != self.written {
+    /// as last read or written here, and nothing made here waits to be written, nor was written since that reading was
+    /// begun. Gone from the folder: no items.
+    fn follow(&mut self, read: &Reading) {
+        if self.made != self.written || self.wrote.is_some_and(|wrote| read.begun.is_none_or(|begun| begun < wrote)) {
             return;
         }
-        let notes = crate::notes::shown();
-        let note = note_of(&notes);
+        let note = note_of(&read.notes);
         let now = note.map(|note| (note.name.clone(), note.stamp));
         if now == self.seen {
             return;
@@ -542,103 +591,243 @@ impl State {
     }
 }
 
-/// The to-do note's items as they are now.
-pub fn list() -> List {
-    let mut state = STATE.lock().unwrap();
-    state.follow();
-    state.list.clone()
+/// Where `item` is among those of `list`: the `n`th, where it was last seen, or, the list having changed outside since, the
+/// nearest there that is as it was. None: it is there no more.
+fn place(list: &List, n: usize, item: &Item) -> Option<usize> {
+    list.items().iter().enumerate().filter(|(_, there)| **there == item).map(|(at, _)| at).min_by_key(|at| at.abs_diff(n))
 }
 
-/// The to-do note's items as they are now, none where there is no to-do note: none written yet, or its folder not to
-/// be reached (a drive taken out). Not that it holds none.
-pub fn read() -> Option<List> {
-    let mut state = STATE.lock().unwrap();
-    state.follow();
-    (state.name.is_some() || state.made != state.written).then(|| state.list.clone())
-}
-
-/// `text` added as an item, first among those not done, its time the one its words name (see `words`), or `due`
-/// where one is set for it: its words as kept. Nothing, with no words left.
-pub fn add(text: &str, due: Option<Due>) -> Option<String> {
-    let (words, named) = words(text, Day::today());
-    if words.trim().is_empty() {
-        return None;
+impl Todos {
+    pub const fn new(within: &'static dyn Within) -> Todos {
+        Todos { within, state: Mutex::new(State { name: None, list: List { lines: Vec::new(), ended: false }, stamp: None, seen: None, wrote: None, made: 0, written: 0, failed: None, was: Vec::new() }), write: Condvar::new(), wrote: Condvar::new() }
     }
-    change(|list| list.add(Item { text: words.clone(), done: false, due: due.or(named) }));
-    Some(words)
-}
 
-/// The items changed here by `change`: shown so at once, and written (see `start`). What it gives back.
-pub fn change<R>(change: impl FnOnce(&mut List) -> R) -> R {
-    let mut state = STATE.lock().unwrap();
-    state.follow();
-    let given = change(&mut state.list);
-    state.made += 1;
-    WRITE.notify_one();
-    given
-}
-
-/// The `n`th item, as `item`, ticked or unticked (`done`): unticked, back where it was among those not done, where it
-/// was ticked here. Nothing, where the `n`th is no longer that item (changed outside meanwhile).
-pub fn tick(n: usize, item: &Item, done: bool) {
-    let mut state = STATE.lock().unwrap();
-    state.follow();
-    if state.list.items().get(n).copied() != Some(item) {
-        return;
+    /// As the notes read last have it, where nothing made here waits to be written.
+    fn now(&self) -> std::sync::MutexGuard<'_, State> {
+        let read = self.within.notes();
+        let mut state = self.state.lock().unwrap();
+        state.follow(&read);
+        state
     }
-    if done {
-        if let Some(was) = state.list.tick(n) {
-            state.was.retain(|(kept, _)| kept != item);
-            state.was.push((Item { done: true, ..item.clone() }, was));
+
+    /// Whether the items are others once `publish` has put another reading of the notes in the last one's place.
+    pub fn others_with(&self, publish: impl FnOnce()) -> bool {
+        let were = self.list();
+        publish();
+        self.list() != were
+    }
+
+    /// The to-do note's items as they are now.
+    pub fn list(&self) -> List {
+        self.now().list.clone()
+    }
+
+    /// The to-do note's items as they are now, none where there is no to-do note: none written yet, or its folder not to
+    /// be reached (a drive taken out). Not that it holds none.
+    pub fn read(&self) -> Option<List> {
+        let state = self.now();
+        (state.name.is_some() || state.made != state.written).then(|| state.list.clone())
+    }
+
+    /// `text` added as an item, first among those not done, its time the one its words name (see `words`), or `due`
+    /// where one is set for it: its words as kept. Nothing, with no words left.
+    pub fn add(&self, text: &str, due: Option<Due>) -> Option<String> {
+        let (words, named) = words(text, Day::today());
+        if words.trim().is_empty() {
+            return None;
         }
-    } else {
-        let at = state.was.iter().position(|(kept, _)| kept == item);
-        let was = at.map(|at| state.was.remove(at).1);
-        state.list.untick(n, was);
+        self.change(|list| list.add(Item { text: words.clone(), done: false, due: due.or(named) }));
+        Some(words)
     }
-    state.made += 1;
-    WRITE.notify_one();
-}
 
-/// The `n`th item, as `item`, changed by `change` (its time set, taken out): nothing, where it is no longer that item.
-pub fn change_item(n: usize, item: &Item, change: impl FnOnce(&mut List, usize)) {
-    let mut state = STATE.lock().unwrap();
-    state.follow();
-    if state.list.items().get(n).copied() != Some(item) {
-        return;
+    /// The items changed here by `change`: shown so at once, and written (see `start`). What it gives back.
+    pub fn change<R>(&self, change: impl FnOnce(&mut List) -> R) -> R {
+        let mut state = self.now();
+        let given = change(&mut state.list);
+        state.made += 1;
+        self.write.notify_one();
+        given
     }
-    change(&mut state.list, n);
-    state.made += 1;
-    WRITE.notify_one();
-}
 
-/// Writes what is changed here (see `change`), on a thread of its own: the last of the changes made by the time it
-/// writes, in the note's place, unless it was changed outside since it was read (then kept beside it as a conflict's
-/// copy, as a note is: see `notes::store`); `told` after each write.
-pub fn start(told: impl Fn() + Send + 'static) {
-    let _ = std::thread::Builder::new().name("glance: to-do".into()).spawn(move || loop {
-        let (made, name, text, was) = {
-            let mut state = WRITE.wait_while(STATE.lock().unwrap(), |state| state.made == state.written).unwrap();
-            let name = state.name.get_or_insert_with(|| crate::update::language().pick(NAMES[0], NAMES[1]).to_string()).clone();
-            (state.made, name, state.list.written(), state.stamp)
-        };
-        let folder = crate::notes::folder();
-        let written = folder.write(&name, &text, was);
-        let mut state = STATE.lock().unwrap();
-        match written {
-            Ok(crate::notes::Written::Done(stamp)) => state.stamp = Some(stamp),
-            // Changed outside meanwhile: what was written here is beside it; it is taken as it is there now.
-            Ok(crate::notes::Written::Apart(..)) => state.stamp = None,
-            Err(error) => {
-                crate::journal::note(format!("to-do: not written ({error})"));
-                state.stamp = None;
+    /// The `n`th item, as `item`, ticked or unticked (`done`): unticked, back where it was among those not done, where it
+    /// was ticked here. Nothing, where that item is there no more (see `place`).
+    pub fn tick(&self, n: usize, item: &Item, done: bool) {
+        let mut state = self.now();
+        let Some(n) = place(&state.list, n, item) else { return };
+        if done {
+            if let Some(was) = state.list.tick(n) {
+                state.was.retain(|(kept, _)| kept != item);
+                state.was.push((Item { done: true, ..item.clone() }, was));
             }
+        } else {
+            let at = state.was.iter().position(|(kept, _)| kept == item);
+            let was = at.map(|at| state.was.remove(at).1);
+            state.list.untick(n, was);
         }
-        state.written = made;
-        drop(state);
+        state.made += 1;
+        self.write.notify_one();
+    }
+
+    /// The `n`th item, as `item`, changed by `change` (its time set, taken out): nothing, where that item is there no more (see
+    /// `place`).
+    pub fn change_item(&self, n: usize, item: &Item, change: impl FnOnce(&mut List, usize)) {
+        let mut state = self.now();
+        let Some(n) = place(&state.list, n, item) else { return };
+        change(&mut state.list, n);
+        state.made += 1;
+        self.write.notify_one();
+    }
+
+    /// The `n`th item, `was` as it began to be written in, as it is written `now`. Where that item is there no more (changed
+    /// outside meanwhile, or taken out), what was written is an item of its own, first among those not done: neither it nor
+    /// what is there now is lost.
+    pub fn rewrite(&self, n: usize, was: &Item, now: Item) {
+        self.change(|list| match place(list, n, was) {
+            Some(n) => {
+                list.set_text(n, now.text);
+                list.set_due(n, now.due);
+            }
+            None => list.add(now),
+        });
+    }
+
+    /// Writes what is changed here (see `change`), on a thread of its own: the last of the changes made by the time it
+    /// writes, in the note's place, unless it was changed outside since it was read (then kept beside it as a conflict's
+    /// copy, as a note is: see `notes::store`). Where it cannot be written (its disk full, its folder's drive gone), it is as it was
+    /// changed here all the same, and written again in a while, or with the next change. `told` as it was written, and as it
+    /// first could not be (see `unsaved`).
+    pub fn start(&'static self, told: impl Fn() + Send + 'static) {
+        let _ = std::thread::Builder::new().name("glance: to-do".into()).spawn(move || loop {
+            let (made, name, text, was) = {
+                let state = self.state.lock().unwrap();
+                let mut state = match state.failed {
+                    Some(failed) => self.write.wait_timeout_while(state, AGAIN, |state| state.made == failed).unwrap().0,
+                    None => self.write.wait_while(state, |state| state.made == state.written).unwrap(),
+                };
+                let name = state.name.get_or_insert_with(|| self.within.name().to_string()).clone();
+                (state.made, name, state.list.written(), state.stamp)
+            };
+            let folder = self.within.folder();
+            let written = folder.write(&name, &text, was);
+            let mut state = self.state.lock().unwrap();
+            let failed = state.failed.take();
+            match written {
+                Ok(written) => {
+                    // (Changed outside meanwhile: what was written here is beside it; it is taken as it is there now.)
+                    state.stamp = if let Written::Done(stamp) = written { Some(stamp) } else { None };
+                    state.written = made;
+                    state.wrote = Some(Instant::now());
+                }
+                Err(error) => {
+                    state.failed = Some(made);
+                    if failed.is_none() {
+                        crate::journal::note(format!("to-do: not written, to be tried again ({error})"));
+                    }
+                }
+            }
+            let is_written = state.failed.is_none();
+            drop(state);
+            self.wrote.notify_all();
+            if is_written {
+                self.within.written();
+            }
+            if is_written || failed.is_none() {
+                told();
+            }
+        });
+    }
+
+    /// Whether what was changed here could not be written (see `start`).
+    pub fn unsaved(&self) -> bool {
+        self.state.lock().unwrap().failed.is_some()
+    }
+
+    /// Glance going: what was changed here is waited for to be written, `most` long. Where it is not then, or could not be,
+    /// the note as it is here is put in the folder `aside`, as a note that cannot be kept is, not lost with it.
+    pub fn ends(&self, most: Duration, aside: &Path) {
+        let state = self.state.lock().unwrap();
+        let state = self.wrote.wait_timeout_while(state, most, |state| state.made != state.written && state.failed != Some(state.made)).unwrap().0;
+        if state.made == state.written {
+            return;
+        }
+        let name = state.name.as_deref().unwrap_or_else(|| self.within.name());
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_millis());
+        let path = aside.join(format!("{} {now}.md", name.strip_suffix(".md").unwrap_or(name)));
+        let put = std::fs::create_dir_all(aside).and_then(|()| std::fs::write(&path, state.list.written()));
+        crate::journal::note(match put {
+            Ok(()) => format!("to-do: what was changed could not be written; it is in {}", path.display()),
+            Err(error) => format!("to-do: what was changed could not be written, nor put in {} ({error})", path.display()),
+        });
+    }
+}
+
+/// The notes as `notes` follows them.
+struct Followed;
+
+impl Within for Followed {
+    fn notes(&self) -> Reading {
+        crate::notes::read_last()
+    }
+
+    fn folder(&self) -> crate::notes::Folder {
+        crate::notes::folder()
+    }
+
+    fn name(&self) -> &'static str {
+        crate::update::language().pick(NAMES[0], NAMES[1])
+    }
+
+    fn written(&self) {
         crate::notes::read_again();
-        told();
-    });
+    }
+}
+
+pub static TODOS: Todos = Todos::new(&Followed);
+
+pub fn list() -> List {
+    TODOS.list()
+}
+
+/// None: there is no to-do note (see `Todos::read`).
+pub fn read() -> Option<List> {
+    TODOS.read()
+}
+
+pub fn add(text: &str, due: Option<Due>) -> Option<String> {
+    TODOS.add(text, due)
+}
+
+pub fn tick(n: usize, item: &Item, done: bool) {
+    TODOS.tick(n, item, done);
+}
+
+pub fn change_item(n: usize, item: &Item, change: impl FnOnce(&mut List, usize)) {
+    TODOS.change_item(n, item, change);
+}
+
+/// The items changed here by `change` (see `Todos::change`).
+pub fn change<R>(change: impl FnOnce(&mut List) -> R) -> R {
+    TODOS.change(change)
+}
+
+/// What is written in an item where it shows (see `Todos::rewrite`).
+pub fn rewrite(n: usize, was: &Item, now: Item) {
+    TODOS.rewrite(n, was, now);
+}
+
+/// What is changed here written from now on, `told` after each time.
+pub fn start(told: impl Fn() + Send + 'static) {
+    TODOS.start(told);
+}
+
+/// Whether what is changed here could not be written (see `Todos::unsaved`).
+pub fn unsaved() -> bool {
+    TODOS.unsaved()
+}
+
+/// Glance going: what is changed here written, or put aside (see `Todos::ends`).
+pub fn ends() {
+    TODOS.ends(std::time::Duration::from_secs(5), &crate::notes::aside());
 }
 
 #[cfg(test)]
@@ -771,5 +960,181 @@ mod tests {
         // A Sunday is the first of its own week from Sunday, the last of its week from Monday.
         let sunday = Day { year: 2026, month: 11, day: 29 };
         assert_eq!(sunday.week_from(0), Day { year: 2026, month: 11, day: 23 });
+    }
+
+    use std::path::PathBuf;
+    use std::sync::mpsc::channel;
+    use std::sync::OnceLock;
+
+    static AT: OnceLock<PathBuf> = OnceLock::new();
+
+    /// The folder read anew each time it is asked.
+    struct Read;
+
+    impl Within for Read {
+        fn notes(&self) -> Reading {
+            let begun = Some(Instant::now());
+            Reading { notes: Arc::new(self.folder().notes()), begun }
+        }
+
+        fn folder(&self) -> Folder {
+            Folder { path: AT.get().unwrap().clone(), apart: " (conflicted copy)" }
+        }
+
+        fn name(&self) -> &'static str {
+            NAMES[1]
+        }
+
+        fn written(&self) {}
+    }
+
+    /// Where the note cannot be written, what was changed here stays, is said not to be saved, and is written as soon as it
+    /// can be. Glance going before, it is put aside whole.
+    #[test]
+    fn what_cannot_be_written_is_not_lost() {
+        static PLACE: OnceLock<PathBuf> = OnceLock::new();
+        struct There;
+        impl Within for There {
+            fn notes(&self) -> Reading {
+                Reading::default()
+            }
+            fn folder(&self) -> Folder {
+                Folder { path: PLACE.get().unwrap().join("notes"), apart: " (conflicted copy)" }
+            }
+            fn name(&self) -> &'static str {
+                NAMES[1]
+            }
+            fn written(&self) {}
+        }
+        static TODOS: Todos = Todos::new(&There);
+        let place = PLACE.get_or_init(|| crate::test_path("todos-unwritten"));
+        std::fs::create_dir_all(place).unwrap();
+        // (A file where their folder is to be: nothing is written in it.)
+        std::fs::write(place.join("notes"), "").unwrap();
+        let (tell, told) = channel();
+        TODOS.start(move || _ = tell.send(()));
+        let is_told = || told.recv_timeout(AGAIN * 3).expect("told");
+
+        TODOS.add("Water the plants", None);
+        is_told();
+        assert!(TODOS.unsaved() && TODOS.list().items().len() == 1);
+        let aside = place.join("aside");
+        TODOS.ends(Duration::from_secs(30), &aside);
+        let put: Vec<_> = std::fs::read_dir(&aside).unwrap().map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap()).collect();
+        assert_eq!(put, ["- [ ] Water the plants\n"]);
+
+        // Written again of itself, once it can be.
+        std::fs::remove_file(place.join("notes")).unwrap();
+        is_told();
+        assert!(!TODOS.unsaved());
+        assert_eq!(std::fs::read_to_string(place.join("notes").join(NAMES[1])).unwrap(), "- [ ] Water the plants\n");
+        TODOS.add("Read", None);
+        TODOS.ends(Duration::from_secs(30), &aside);
+        assert_eq!(std::fs::read_dir(&aside).unwrap().count(), 1, "written, nothing more is put aside");
+        assert!(std::fs::read_to_string(place.join("notes").join(NAMES[1])).unwrap().contains("Read"));
+        std::fs::remove_dir_all(place).unwrap();
+    }
+
+    /// The folder read as the note was written here, and told of only after: the items stay as they were changed here, and
+    /// changed again they are written in the note, not in a conflict's copy. Read once more, what another wrote is taken.
+    #[test]
+    fn what_was_read_before_a_change_is_not_taken_after_it() {
+        static LAST: Mutex<Option<Reading>> = Mutex::new(None);
+        static PLACE: OnceLock<PathBuf> = OnceLock::new();
+        struct Slow;
+        impl Within for Slow {
+            fn notes(&self) -> Reading {
+                LAST.lock().unwrap().clone().unwrap_or_default()
+            }
+            fn folder(&self) -> Folder {
+                Folder { path: PLACE.get().unwrap().clone(), apart: " (conflicted copy)" }
+            }
+            fn name(&self) -> &'static str {
+                NAMES[1]
+            }
+            fn written(&self) {}
+        }
+        static TODOS: Todos = Todos::new(&Slow);
+        let place = PLACE.get_or_init(|| crate::test_path("todos-slow"));
+        let (tell, told) = channel();
+        TODOS.start(move || _ = tell.send(()));
+        let is_written = || told.recv_timeout(Duration::from_secs(5)).expect("written");
+        let read = || {
+            let begun = Some(Instant::now());
+            Reading { notes: Arc::new(Slow.folder().notes()), begun }
+        };
+        let publish = |reading: Reading| TODOS.others_with(|| *LAST.lock().unwrap() = Some(reading));
+
+        TODOS.add("Post the letter", None);
+        is_written();
+        let before = read();
+        TODOS.add("Water the plants", None);
+        is_written();
+        assert!(!publish(before), "the one added last is gone");
+        TODOS.add("Read", None);
+        is_written();
+        let files = || std::fs::read_dir(place).unwrap().map(|entry| entry.unwrap().file_name().into_string().unwrap()).collect::<Vec<_>>();
+        assert_eq!((files(), TODOS.list().items().len()), (vec![NAMES[1].to_string()], 3));
+        assert!(!publish(read()));
+        std::fs::write(place.join(NAMES[1]), "- [ ] Call home\n").unwrap();
+        assert!(publish(read()) && TODOS.list().items().len() == 1);
+        std::fs::remove_dir_all(place).unwrap();
+    }
+
+    /// Changed here it shows at once and is written, changed by another it is taken as that has it, and what is no longer the
+    /// item meant is left alone.
+    #[test]
+    fn the_to_dos_are_kept_in_their_note() {
+        static TODOS: Todos = Todos::new(&Read);
+        let folder = AT.get_or_init(|| crate::test_path("todos"));
+        assert!(TODOS.read().is_none(), "there is no note of them yet");
+        let (told, written) = channel();
+        TODOS.start(move || _ = told.send(()));
+        let is_written = || written.recv_timeout(Duration::from_secs(5)).expect("written");
+        let note = || std::fs::read_to_string(folder.join(NAMES[1])).unwrap();
+
+        assert_eq!(TODOS.add("Water the plants", None).as_deref(), Some("Water the plants"));
+        assert_eq!(TODOS.add("  ", None), None);
+        assert_eq!(TODOS.list().items().len(), 1);
+        is_written();
+        assert!(note().contains("- [ ] Water the plants"), "{}", note());
+        let due = Due::read("2026-12-27 18:00");
+        TODOS.add("Post the letter", due);
+        is_written();
+        let items = || TODOS.list().items().into_iter().map(|item| (item.text.clone(), item.done)).collect::<Vec<_>>();
+        assert_eq!(items(), [("Post the letter".into(), false), ("Water the plants".into(), false)]);
+
+        // Ticked it goes among those done, unticked back where it was.
+        let first = TODOS.list().items()[0].clone();
+        assert_eq!(first.due, due);
+        TODOS.tick(0, &first, true);
+        is_written();
+        assert_eq!(items(), [("Water the plants".into(), false), ("Post the letter".into(), true)]);
+        assert!(note().contains("- [x] Post the letter @2026-12-27 18:00"), "{}", note());
+        TODOS.tick(1, &Item { done: true, ..first.clone() }, false);
+        is_written();
+        assert_eq!(items()[0].0, "Post the letter");
+
+        // Another writes it: taken so. What was meant for what is there no more changes nothing.
+        std::fs::write(folder.join(NAMES[1]), "# Today\n\n- [ ] Call home, soon\n").unwrap();
+        assert_eq!(items(), [("Call home, soon".into(), false)]);
+        TODOS.change_item(0, &first, |list, n| list.remove(n));
+        assert_eq!(items().len(), 1);
+        // Written in here as another puts one before it, it is that item still. As another changes it, both are kept.
+        let home = TODOS.list().items()[0].clone();
+        std::fs::write(folder.join(NAMES[1]), "# Today\n\n- [ ] Sleep\n- [ ] Call home, soon\n").unwrap();
+        TODOS.rewrite(0, &home, Item { text: "Call home".into(), ..home.clone() });
+        is_written();
+        assert_eq!(items(), [("Sleep".into(), false), ("Call home".into(), false)]);
+        std::fs::write(folder.join(NAMES[1]), "# Today\n\n- [ ] Sleep\n- [ ] Call them\n").unwrap();
+        TODOS.rewrite(1, &Item { text: "Call home".into(), ..home.clone() }, Item { text: "Call home at six".into(), ..home });
+        is_written();
+        assert_eq!(items(), [("Call home at six".into(), false), ("Sleep".into(), false), ("Call them".into(), false)]);
+        TODOS.add("Read", None);
+        is_written();
+        assert!(note().starts_with("# Today") && note().contains("- [ ] Read"), "{}", note());
+        // Not among the notes.
+        assert!(but_todo(&Read.notes().notes).is_empty() && Read.notes().notes.len() == 1);
+        std::fs::remove_dir_all(folder).unwrap();
     }
 }

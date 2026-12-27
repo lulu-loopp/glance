@@ -1775,7 +1775,7 @@ impl Writing {
     /// in "unsaved notes", not lost with it (and said so in the journal).
     pub fn put_aside(&self) {
         let stem = self.name.as_deref().and_then(|name| std::path::Path::new(name).file_stem()).map_or_else(|| "note".to_string(), |stem| stem.to_string_lossy().into_owned());
-        let dir = crate::settings::config_dir().join("unsaved notes");
+        let dir = crate::notes::aside();
         let path = dir.join(format!("{stem} {}.md", crate::station::now_ms()));
         let put = std::fs::create_dir_all(&dir).and_then(|()| std::fs::write(&path, self.editor.text()));
         crate::journal::note(match put {
