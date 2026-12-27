@@ -57,7 +57,8 @@ struct Chip {
 /// the one it left (each by its key, see `key_of`, since when, and how grown it was then), when it began to go down
 /// (and as far up as it was then), when the devices were
 /// asked to say themselves and how many times since, where on the screen what was let go on a device went (the drag,
-/// its mark's middle), and what it showed as it was last drawn.
+/// its mark's middle), the phones paired as it rose for the drag (see `nearby::paired_phones`), and what it showed as
+/// it was last drawn.
 struct Strip {
     drag: u64,
     rose: (Instant, f32),
@@ -69,6 +70,7 @@ struct Strip {
     asked: Instant,
     announced: usize,
     into: Option<(u64, POINT)>,
+    phones: Vec<Device>,
     drawn: Option<Shown>,
 }
 
@@ -186,7 +188,7 @@ fn stays(state: &Sending) -> Duration {
 
 impl Strip {
     fn new(drag: u64, now: Instant) -> Strip {
-        Strip { drag, rose: (now, 0.0), chips: Vec::new(), stays_here: false, over: None, left: None, falls: None, asked: now, announced: 0, into: None, drawn: None }
+        Strip { drag, rose: (now, 0.0), chips: Vec::new(), stays_here: false, over: None, left: None, falls: None, asked: now, announced: 0, into: None, phones: Vec::new(), drawn: None }
     }
 
     /// Rising again at `now`, from as far up as it is (going down: no more).
@@ -272,31 +274,39 @@ pub fn tick(now: Instant) -> (bool, Option<Duration>) {
             }
             None => *held = Some(Strip::new(drag, now)),
         }
+        if let Some(strip) = held.as_mut() {
+            strip.phones = crate::nearby::paired_phones();
+        }
     }
     let Some(strip) = held.as_mut() else { return (false, None) };
     let open = under_way && drag == strip.drag;
     if open {
         strip.stays_here = stays_here;
     }
-    // Its devices: those seen nearby and the paired PCs reached without that (see `nearby::droppable`), in the order they
-    // were first seen; one gone kept while it is sent to.
-    let devices = crate::nearby::droppable(&nearby);
+    // Its devices: those seen nearby, the phones paired and the paired PCs reached without that (see
+    // `nearby::droppable`), in the order they were first seen; one gone kept while it is sent to.
+    let devices = crate::nearby::droppable(&nearby, &strip.phones);
     strip.chips.retain(|chip| chip.job.is_some() || devices.iter().any(|device| device.fingerprint.eq_ignore_ascii_case(&chip.device.fingerprint)));
     for device in devices {
         match strip.chips.iter_mut().find(|chip| chip.device.fingerprint.eq_ignore_ascii_case(&device.fingerprint)) {
             // (Named as the strip first had it: its key is made from that.)
             Some(chip) => chip.device = crate::nearby::Device { fingerprint: chip.device.fingerprint.clone(), ..device },
-            None => strip.chips.push(Chip { device, job: None }),
+            // (What is held for it still, the strip gone down since: shown again, to be cancelled there.)
+            None => {
+                let job = crate::nearby::take_up(&nearby, &device.fingerprint).map(|job| (job, None));
+                strip.chips.push(Chip { device, job });
+            }
         }
     }
-    // Each sending's end, as it is told: shown so a while.
+    // Each sending's end, as it is told, and one held for a phone to take: shown so a while.
     let mut due: Option<Duration> = None;
     let mut sooner = |after: Duration| due = Some(due.map_or(after, |due| due.min(after)));
     let mut lingered = true;
     for chip in &mut strip.chips {
         let Some(state) = Strip::sending(chip, &nearby.sendings) else { continue };
         let Some((job, ended)) = chip.job.as_mut() else { continue };
-        if !state.over() {
+        if !state.over() && state != Sending::Held {
+            *ended = None;
             lingered = false;
             continue;
         }
@@ -304,7 +314,7 @@ pub fn tick(now: Instant) -> (bool, Option<Duration>) {
         let left = stays(&state).saturating_sub(now.saturating_duration_since(ended));
         if left.is_zero() {
             // (Over and shown long enough: while something is dragged still, the device as it is again.)
-            if open {
+            if open && state.over() {
                 crate::nearby::forget(*job);
                 chip.job = None;
             }
@@ -319,7 +329,7 @@ pub fn tick(now: Instant) -> (bool, Option<Duration>) {
     if let Some((falls, _)) = strip.falls {
         if now.saturating_duration_since(falls) >= rising(true) {
             for (job, _) in strip.chips.iter().filter_map(|chip| chip.job) {
-                crate::nearby::forget(job);
+                crate::nearby::leave(job);
             }
             *held = None;
             changed();
@@ -392,10 +402,10 @@ fn over(key: u64, on: bool, now: Instant) {
     crate::app().controller.wake();
 }
 
-/// The sending `job` shown on `chip` (what it showed before, over, forgotten).
+/// The sending `job` shown on `chip` (what it showed before no longer).
 fn shows_job(chip: &mut Chip, job: u64) {
     if let Some((was, _)) = chip.job.replace((job, None)) {
-        crate::nearby::forget(was);
+        crate::nearby::leave(was);
     }
 }
 

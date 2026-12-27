@@ -513,21 +513,39 @@ pub fn targets_now() -> Vec<Target> {
     targets(&shown.devices, &crate::phone::phones(), &crate::phone::trusted_kept(), &crate::pcs::listed(), &shown.added)
 }
 
-/// What is offered to drop onto (see `station::send::tick`): the devices found nearby, then the PCs paired that are not
-/// found and are reached all the same (at an address kept, or across networks: see `pcs::answers`).
-pub fn droppable(shown: &Shown) -> Vec<Device> {
-    droppable_of(&shown.devices, &crate::pcs::listed(), |pc| crate::pcs::answers(pc))
+/// What is offered to drop onto (see `station::send::tick`): the devices found nearby, then the phones paired
+/// (`phones`, see `paired_phones`) that are not found (what is sent to one is held for its app to take, as from a
+/// menu's "发送到"), then the PCs paired that are not found and are reached all the same (at an address kept, or across
+/// networks: see `pcs::answers`).
+pub fn droppable(shown: &Shown, phones: &[Device]) -> Vec<Device> {
+    droppable_of(&shown.devices, phones, &crate::pcs::listed(), |pc| crate::pcs::answers(pc))
 }
 
-fn droppable_of(devices: &[Device], paired: &[crate::pcs::Paired], reached: impl Fn(&str) -> bool) -> Vec<Device> {
-    let away = paired.iter().filter(|pc| !devices.iter().any(|device| device.fingerprint.eq_ignore_ascii_case(&pc.fingerprint)) && reached(&pc.fingerprint));
-    devices.iter().cloned().chain(away.map(Device::from)).collect()
+fn droppable_of(devices: &[Device], phones: &[Device], paired: &[crate::pcs::Paired], reached: impl Fn(&str) -> bool) -> Vec<Device> {
+    let away = |fingerprint: &str| !devices.iter().any(|device| device.fingerprint.eq_ignore_ascii_case(fingerprint));
+    let phones = phones.iter().filter(|phone| away(&phone.fingerprint)).cloned();
+    let pcs = paired.iter().filter(|pc| away(&pc.fingerprint) && reached(&pc.fingerprint)).map(Device::from);
+    devices.iter().cloned().chain(phones).chain(pcs).collect()
 }
 
-/// The device of `fingerprint`, found nearby or a PC paired, to say how a sending to it goes.
+/// The phones paired whose app may be sent to whether they are found nearby or not (see `targets`), read from where the
+/// helper keeps them.
+pub fn paired_phones() -> Vec<Device> {
+    targets(&[], &crate::phone::phones(), &crate::phone::trusted_kept(), &[], &[]).into_iter().map(Device::from).collect()
+}
+
+/// The device of `fingerprint`, found nearby or one this PC may send to all the same (a phone or a PC paired), to say
+/// how a sending to it goes.
 pub fn sendable(fingerprint: &str) -> Option<Device> {
     let found = shown().devices.into_iter().find(|device| device.fingerprint.eq_ignore_ascii_case(fingerprint));
-    found.or_else(|| crate::pcs::listed().iter().find(|pc| pc.fingerprint.eq_ignore_ascii_case(fingerprint)).map(Device::from))
+    found.or_else(|| targets_now().into_iter().find(|target| target.fingerprint.eq_ignore_ascii_case(fingerprint)).map(Device::from))
+}
+
+impl From<Target> for Device {
+    fn from(target: Target) -> Device {
+        let pairs = target.paired_pc();
+        Device { fingerprint: target.fingerprint, alias: target.name, model: target.model, kind: target.kind, glance: target.glance, pairs }
+    }
 }
 
 impl From<&crate::pcs::Paired> for Device {
@@ -624,12 +642,43 @@ pub fn forget(job: u64) {
     });
 }
 
+/// The sendings nothing shows any more though they are not over (see `leave`).
+static LEFT: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
+
+/// Sending `job` no longer shown, over or not: over, forgotten now, else as soon as it is.
+pub fn leave(job: u64) {
+    let mut left = LEFT.lock().unwrap();
+    if shown().sendings.get(&job).is_some_and(|state| !state.over()) {
+        left.insert(job);
+    } else {
+        drop(left);
+        forget(job);
+    }
+}
+
+/// The sending held for the phone `to` to take that nothing shows any more (see `leave`), where there is one: shown
+/// again by who asks, and its to forget or leave.
+pub fn take_up(shown: &Shown, to: &str) -> Option<u64> {
+    let mut left = LEFT.lock().unwrap();
+    let job = left.iter().copied().find(|job| shown.sendings.get(job) == Some(&Sending::Held) && shown.outgoing.get(job).is_some_and(|outgoing| outgoing.fingerprint.eq_ignore_ascii_case(to)))?;
+    left.remove(&job);
+    Some(job)
+}
+
 /// Sending `job` goes as `state`: shown so, and the station told where it is over.
 fn sending(job: u64, state: Sending) {
     let over = state.over();
+    let mut left = LEFT.lock().unwrap();
+    let unseen = over && left.remove(&job);
     change(|shown| {
-        shown.sendings.insert(job, state);
+        if unseen {
+            shown.sendings.remove(&job);
+            shown.outgoing.remove(&job);
+        } else {
+            shown.sendings.insert(job, state);
+        }
     });
+    drop(left);
     if over {
         crate::station::run::ask(crate::station::run::Ask::Sent(job));
     }
@@ -1250,8 +1299,35 @@ mod tests {
     fn a_paired_pc_reached_is_dropped_onto_though_not_found() {
         let found = [Device { fingerprint: "ab".into(), alias: "Study".into(), model: None, kind: Some("desktop".into()), glance: true, pairs: true }];
         let paired = ["AB", "CD", "EF"].map(|fingerprint| crate::pcs::Paired { fingerprint: fingerprint.into(), alias: fingerprint.into(), ..Default::default() });
-        let listed: Vec<String> = super::droppable_of(&found, &paired, |pc| pc != "EF").into_iter().map(|device| device.fingerprint).collect();
-        assert_eq!(listed, ["ab", "CD"]);
+        let phone = |fingerprint: &str| Device { fingerprint: fingerprint.into(), alias: "Fold".into(), model: None, kind: Some("mobile".into()), glance: true, pairs: false };
+        let listed = |found: &[Device]| -> Vec<String> { super::droppable_of(found, &[phone("12")], &paired, |pc| pc != "EF").into_iter().map(|device| device.fingerprint).collect() };
+        // (A phone paired is dropped onto found or not, once: what is sent to it is held for it to take.)
+        assert_eq!(listed(&found), ["ab", "12", "CD"]);
+        assert_eq!(listed(&[found[0].clone(), phone("12")]), ["ab", "12", "CD"]);
+    }
+
+    /// A sending held for a phone, no longer shown, is taken up again by who shows that phone, and forgotten as it is
+    /// over where none did.
+    #[test]
+    fn a_sending_left_is_forgotten_once_it_is_over() {
+        let outgoing = |to: &str| Outgoing { fingerprint: to.into(), to: "Fold".into(), kind: Some("mobile".into()), first: "a.jpg".into(), files: 1, bytes: 1 };
+        let (held, unseen, over) = (job(), job(), job());
+        change(|shown| {
+            for (job, to, state) in [(held, "f0a1", Sending::Held), (unseen, "f0a2", Sending::Held), (over, "f0a3", Sending::Sent)] {
+                shown.outgoing.insert(job, outgoing(to));
+                shown.sendings.insert(job, state);
+            }
+        });
+        for job in [held, unseen, over] {
+            leave(job);
+        }
+        assert!(!shown().sendings.contains_key(&over) && !shown().outgoing.contains_key(&over));
+        assert_eq!((take_up(&shown(), "F0A1"), take_up(&shown(), "F0A1")), (Some(held), None));
+        sending(held, Sending::Sent);
+        sending(unseen, Sending::Sent);
+        assert_eq!(shown().sendings.get(&held), Some(&Sending::Sent));
+        assert!(!shown().sendings.contains_key(&unseen) && !shown().outgoing.contains_key(&unseen));
+        forget(held);
     }
 
     /// A phone paired by its browser is listed among the paired phones while its page is open (the helper lists the

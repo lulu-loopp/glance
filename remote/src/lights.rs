@@ -507,16 +507,29 @@ fn set_those_there(config: &Config, on: bool, light: &Light) -> std::io::Result<
         if behind.is_empty() || (!on && attempt > 0) {
             break;
         }
+        let mut asked = vec![false; devices.len()];
         for at in behind {
             let (mode, colors) = &wanted[at];
+            // (The colours first: some drivers send the LEDs' colours as they are put in the mode, those they have
+            // then, and a card that drops what follows at once, as Colorful's do, kept the colour before.)
+            if let (Some((_, Mode { per_led: true, .. })) | None, Some(colors)) = (mode, colors) {
+                client.set_colors(at as u32, colors)?;
+            }
             if let Some((index, mode)) = mode {
                 client.set_mode(at as u32, *index, mode)?;
             }
-            if let Some(colors) = colors {
+            asked[at] = true;
+        }
+        std::thread::sleep(SETTLING);
+        // Then again, the mode settled: a driver that sends no colours as the mode is chosen has them only now.
+        for at in (0..devices.len()).filter(|at| asked[*at]) {
+            if let (Some(_), Some(colors)) = &wanted[at] {
                 client.set_colors(at as u32, colors)?;
             }
         }
-        std::thread::sleep(SETTLING);
+        if asked.iter().zip(&wanted).any(|(asked, (_, colors))| *asked && colors.is_some()) {
+            std::thread::sleep(SETTLING);
+        }
         let named: Vec<String> = devices.iter().map(|device| device.name.clone()).collect();
         devices = client.devices()?;
         if devices.iter().map(|device| &device.name).ne(named.iter()) {
@@ -526,15 +539,20 @@ fn set_those_there(config: &Config, on: bool, light: &Light) -> std::io::Result<
     // Put out, a device that would not go to its own "off" (some take a
     // colour but not a change of mode) is painted with no light instead.
     if !on {
-        let mut darkened = false;
-        for (at, device) in devices.iter().enumerate().filter(|(_, device)| device.lit()) {
-            if let Some((index, mode)) = painted(device, 0) {
-                client.set_mode(at as u32, index, &mode)?;
-                client.set_colors(at as u32, &vec![0; device.leds])?;
-                darkened = true;
+        let lit: Vec<usize> = (0..devices.len()).filter(|at| devices[*at].lit() && painted(&devices[*at], 0).is_some()).collect();
+        // (Their colours before the mode and after it, as above.)
+        for &at in &lit {
+            let (index, mode) = painted(&devices[at], 0).expect("one it is painted by");
+            if mode.per_led {
+                client.set_colors(at as u32, &vec![0; devices[at].leds])?;
             }
+            client.set_mode(at as u32, index, &mode)?;
         }
-        if darkened {
+        if !lit.is_empty() {
+            std::thread::sleep(SETTLING);
+            for &at in &lit {
+                client.set_colors(at as u32, &vec![0; devices[at].leds])?;
+            }
             std::thread::sleep(SETTLING);
         }
     }
