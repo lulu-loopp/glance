@@ -26,6 +26,11 @@ const ANSWER: Duration = Duration::from_secs(8);
 /// is, and how long it is given each time before it is read back.
 const TRIES: usize = 4;
 const SETTLING: Duration = Duration::from_millis(400);
+/// How long a device is left alone before what it is sent is sure to be taken: some drop all that comes within about half a
+/// second of what they were sent last (NZXT's Kraken, and a Colorful card by how it was left lit), what is dropped putting that off again.
+const QUIET: Duration = Duration::from_millis(1000);
+/// How often a wait looks whether something else is wanted meanwhile.
+const LOOKS: Duration = Duration::from_millis(50);
 
 const CONTROLLER_COUNT: u32 = 0;
 const CONTROLLER_DATA: u32 = 1;
@@ -421,17 +426,63 @@ fn painted(device: &Device, colour: u32) -> Option<(usize, Mode)> {
     Some((at, device.modes[at].in_color(colour)))
 }
 
+/// When the devices were last sent anything by this helper (none: not since it started).
+static LAST_SENT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+
 /// The lights put out, or lit as `light` has them: every device in that
 /// colour and doing that, as nearly as it can (one with no such mode of
-/// its own, steady in the colour). Returns how many devices there are.
-pub fn set(config: &Config, on: bool, light: &Light) -> std::io::Result<usize> {
+/// its own, steady in the colour). Returns how many devices there are, or
+/// none where it was given up, the lights wanted otherwise meanwhile
+/// (`superseded`): what is wanted then sets them all.
+pub fn set(config: &Config, on: bool, light: &Light, superseded: &dyn Fn() -> bool) -> std::io::Result<Option<usize>> {
+    let mut last = LAST_SENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    set_by(&|| server(config), config.strip_leds, on, light, superseded, &mut last)
+}
+
+/// `set`, OpenRGB reached by `server`, the devices last sent something at `last`. Asked at once, however lately they were set
+/// before. What was sent then may have been dropped by some (see `QUIET`): done again once they were left alone.
+fn set_by(server: &dyn Fn() -> std::io::Result<Client>, strip_leds: u32, on: bool, light: &Light, superseded: &dyn Fn() -> bool, last: &mut Option<Instant>) -> std::io::Result<Option<usize>> {
+    let mut hurried = last.is_some_and(|last| last.elapsed() < QUIET);
     // (Begun again, a few times at most, should the devices there are change under it.)
     for _ in 0..TRIES {
-        if let Some(devices) = set_those_there(config, on, light)? {
-            return Ok(devices);
+        match set_those_there(&mut server()?, strip_leds, on, light, superseded, last)? {
+            Done::GivenUp => return Ok(None),
+            Done::Others => {}
+            Done::Set { devices, doubtful } if !hurried && !doubtful => return Ok(Some(devices)),
+            Done::Set { .. } => {
+                if !waited(QUIET.saturating_sub(last.map_or(QUIET, |last| last.elapsed())), superseded) {
+                    return Ok(None);
+                }
+                hurried = false;
+            }
         }
     }
     Err(std::io::Error::other("the lighting devices keep changing"))
+}
+
+/// Waits `long`, false where the lights are wanted otherwise by then.
+fn waited(long: Duration, superseded: &dyn Fn() -> bool) -> bool {
+    let until = Instant::now() + long;
+    loop {
+        if superseded() {
+            return false;
+        }
+        let left = until.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return true;
+        }
+        std::thread::sleep(left.min(LOOKS));
+    }
+}
+
+/// How setting the devices there were ended.
+enum Done {
+    /// Those, all asked. `doubtful`: one was sent things so close together that it may have dropped what counts.
+    Set { devices: usize, doubtful: bool },
+    /// They were others by the time they were read back.
+    Others,
+    /// The lights are wanted otherwise.
+    GivenUp,
 }
 
 /// The breathing of a device among others, as near theirs as it can be: a mode showing its LEDs' colours (the memory's)
@@ -445,11 +496,10 @@ fn paced(mode: &Mode, one_is_slow: bool) -> Mode {
     }
 }
 
-/// `set`, for the devices there are as it begins: none, if by the time
-/// they are read back they are others (OpenRGB still finding them, or one
+/// `set`, for the devices there are as it begins: they may be others by
+/// the time they are read back (OpenRGB still finding them, or one
 /// plugged in or out).
-fn set_those_there(config: &Config, on: bool, light: &Light) -> std::io::Result<Option<usize>> {
-    let mut client = server(config)?;
+fn set_those_there(client: &mut Client, strip_leds: u32, on: bool, light: &Light, superseded: &dyn Fn() -> bool, last: &mut Option<Instant>) -> std::io::Result<Done> {
     let mut devices = client.devices()?;
     // A header for addressable strips that OpenRGB has no LEDs for sends
     // nothing: given some, so that what is plugged into it is reached.
@@ -458,7 +508,7 @@ fn set_those_there(config: &Config, on: bool, light: &Light) -> std::io::Result<
         for (zone, of) in device.zones.iter().enumerate() {
             if of.leds == 0 && of.leds_max > 0 {
                 let mut body = (zone as u32).to_le_bytes().to_vec();
-                body.extend_from_slice(&config.strip_leds.min(of.leds_max).to_le_bytes());
+                body.extend_from_slice(&strip_leds.min(of.leds_max).to_le_bytes());
                 client.send(index as u32, RESIZE_ZONE, &body)?;
                 resized = true;
             }
@@ -498,6 +548,9 @@ fn set_those_there(config: &Config, on: bool, light: &Light) -> std::io::Result<
             })
         })
         .collect();
+    // One going from a mode of its own to one that shows its LEDs' colours is sent those in the mode it is in still, which some
+    // take for that mode again, and drop the one after.
+    let doubtful = devices.iter().zip(&wanted).any(|(device, (mode, _))| mode.as_ref().is_some_and(|(_, mode)| mode.per_led) && device.modes.get(device.active).is_some_and(|mode| !mode.per_led));
     // Asked, then read back: a device that is not in the mode asked for
     // (what is sent over its bus does not always arrive) is asked again.
     for attempt in 0..TRIES {
@@ -520,7 +573,10 @@ fn set_those_there(config: &Config, on: bool, light: &Light) -> std::io::Result<
             }
             asked[at] = true;
         }
-        std::thread::sleep(SETTLING);
+        *last = Some(Instant::now());
+        if !waited(SETTLING, superseded) {
+            return Ok(Done::GivenUp);
+        }
         // Then again, the mode settled: a driver that sends no colours as the mode is chosen has them only now.
         for at in (0..devices.len()).filter(|at| asked[*at]) {
             if let (Some(_), Some(colors)) = &wanted[at] {
@@ -528,12 +584,15 @@ fn set_those_there(config: &Config, on: bool, light: &Light) -> std::io::Result<
             }
         }
         if asked.iter().zip(&wanted).any(|(asked, (_, colors))| *asked && colors.is_some()) {
-            std::thread::sleep(SETTLING);
+            *last = Some(Instant::now());
+            if !waited(SETTLING, superseded) {
+                return Ok(Done::GivenUp);
+            }
         }
         let named: Vec<String> = devices.iter().map(|device| device.name.clone()).collect();
         devices = client.devices()?;
         if devices.iter().map(|device| &device.name).ne(named.iter()) {
-            return Ok(None);
+            return Ok(Done::Others);
         }
     }
     // Put out, a device that would not go to its own "off" (some take a
@@ -549,14 +608,20 @@ fn set_those_there(config: &Config, on: bool, light: &Light) -> std::io::Result<
             client.set_mode(at as u32, index, &mode)?;
         }
         if !lit.is_empty() {
-            std::thread::sleep(SETTLING);
+            *last = Some(Instant::now());
+            if !waited(SETTLING, superseded) {
+                return Ok(Done::GivenUp);
+            }
             for &at in &lit {
                 client.set_colors(at as u32, &vec![0; devices[at].leds])?;
             }
-            std::thread::sleep(SETTLING);
+            *last = Some(Instant::now());
+            if !waited(SETTLING, superseded) {
+                return Ok(Done::GivenUp);
+            }
         }
     }
-    Ok(Some(devices.len()))
+    Ok(Done::Set { devices: devices.len(), doubtful })
 }
 
 /// Whether the lights are on: any device lit. None while OpenRGB is not
@@ -727,5 +792,118 @@ mod tests {
         assert_eq!(super::listener(port), Some(std::process::id()));
         drop(listening);
         assert_eq!(super::listener(port), None);
+    }
+
+    /// A card as Colorful's: whatever comes within half a second of what it was sent last is dropped, and puts that off.
+    #[derive(Default)]
+    struct Card {
+        /// As OpenRGB has it: its mode (0 "Direct", 1 "Spectrum Cycle") and its colour.
+        mode: u32,
+        colour: u32,
+        /// As it is lit: none while it goes through every colour.
+        shown: Option<u32>,
+        sent: Option<Instant>,
+    }
+
+    impl Card {
+        fn takes(&mut self) {
+            if self.sent.replace(Instant::now()).is_none_or(|sent| sent.elapsed() >= Duration::from_millis(500)) {
+                self.shown = (self.mode == 0).then_some(self.colour);
+            }
+        }
+
+        fn described(&self) -> Vec<u8> {
+            let mut body = vec![0u8; 8];
+            for text in ["A card", "Its maker", "", "", "", ""] {
+                body.extend(string(text));
+            }
+            body.extend_from_slice(&2u16.to_le_bytes());
+            body.extend_from_slice(&self.mode.to_le_bytes());
+            for (name, colour_mode) in [("Direct", COLORS_PER_LED), ("Spectrum Cycle", 0)] {
+                body.extend(string(name));
+                body.extend_from_slice(&[0u8; 44]);
+                body.extend_from_slice(&colour_mode.to_le_bytes());
+                body.extend_from_slice(&0u16.to_le_bytes());
+            }
+            // No zones, one LED, its colour.
+            body.extend_from_slice(&0u16.to_le_bytes());
+            body.extend_from_slice(&1u16.to_le_bytes());
+            body.extend(string("LED"));
+            body.extend_from_slice(&0u32.to_le_bytes());
+            body.extend_from_slice(&1u16.to_le_bytes());
+            body.extend_from_slice(&self.colour.to_le_bytes());
+            body
+        }
+    }
+
+    /// An OpenRGB with `card` alone: what reaches it.
+    fn openrgb(card: std::sync::Arc<std::sync::Mutex<Card>>) -> impl Fn() -> std::io::Result<Client> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let card = card.clone();
+                std::thread::spawn(move || -> std::io::Result<()> {
+                    loop {
+                        let mut header = [0u8; 16];
+                        stream.read_exact(&mut header)?;
+                        let word = |at: usize| u32::from_le_bytes(header[at..at + 4].try_into().unwrap());
+                        let mut body = vec![0u8; word(12) as usize];
+                        stream.read_exact(&mut body)?;
+                        let mut card = card.lock().unwrap();
+                        let answer = match word(8) {
+                            CONTROLLER_COUNT => 1u32.to_le_bytes().to_vec(),
+                            CONTROLLER_DATA => card.described(),
+                            UPDATE_LEDS => {
+                                card.colour = u32::from_le_bytes(body[6..10].try_into().unwrap());
+                                card.takes();
+                                continue;
+                            }
+                            UPDATE_MODE => {
+                                card.mode = u32::from_le_bytes(body[4..8].try_into().unwrap());
+                                card.takes();
+                                continue;
+                            }
+                            other => panic!("not asked by Glance: {other}"),
+                        };
+                        let mut out = b"ORGB".to_vec();
+                        for word in [0, word(8), answer.len() as u32] {
+                            out.extend_from_slice(&word.to_le_bytes());
+                        }
+                        stream.write_all(&[out, answer].concat())?;
+                    }
+                });
+            }
+        });
+        move || TcpStream::connect(at).map(Client)
+    }
+
+    /// However fast the lights are switched, a card that drops what comes too close is left as they were last wanted: given up
+    /// as something else is wanted, and what was sent too close sent again once it was left alone.
+    #[test]
+    fn a_card_that_drops_what_comes_too_close_is_as_last_wanted() {
+        let card = std::sync::Arc::new(std::sync::Mutex::new(Card::default()));
+        let server = openrgb(card.clone());
+        let mut last = None;
+        let mut set = |on: bool, color: &str, effect: Effect, till: Duration| {
+            let began = Instant::now();
+            set_by(&server, 0, on, &Light { color: color.into(), effect, brightness: 100 }, &|| began.elapsed() >= till, &mut last).unwrap()
+        };
+        let whole = Duration::MAX;
+        for gap in [0, 120, 300, 450, 600] {
+            let gap = Duration::from_millis(gap);
+            assert_eq!(set(true, "FF0000", Effect::Steady, gap), None, "{gap:?}");
+            assert_eq!(set(false, "FF0000", Effect::Steady, gap), None, "{gap:?}");
+            assert_eq!(set(true, "00FF00", Effect::Steady, whole), Some(1));
+            assert_eq!(card.lock().unwrap().shown, Some(0x0000_FF00), "{gap:?}");
+        }
+        // From going through every colour to one, and to none.
+        for (on, shown) in [(true, 0x00FF_0000), (false, 0)] {
+            assert_eq!(set(true, "FF0000", Effect::Rainbow, whole), Some(1));
+            assert_eq!(card.lock().unwrap().shown, None);
+            std::thread::sleep(QUIET);
+            assert_eq!(set(on, "0000FF", Effect::Steady, whole), Some(1));
+            assert_eq!(card.lock().unwrap().shown, Some(shown));
+        }
     }
 }

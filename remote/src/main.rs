@@ -152,6 +152,8 @@ struct Helper {
     state: Mutex<State>,
     /// Held while the lights are being set: one at a time.
     lighting: Mutex<()>,
+    /// How many times the lights were asked for: the last asked is how they are to be (see `Helper::lights`).
+    lights_asked: std::sync::atomic::AtomicU64,
     /// A maker's own lighting program has started since OpenRGB was last
     /// started: OpenRGB is to be started afresh before it is asked again.
     stale: std::sync::atomic::AtomicBool,
@@ -201,9 +203,17 @@ fn lit_at_start(raised: bool, last_set: Option<bool>, running: impl FnOnce() -> 
 }
 
 impl Helper {
+    /// The lights on or off, as they are chosen to be. Asked again meanwhile, this is given up, or not begun: they are as
+    /// the last asked, whichever is let on first, and nothing is set that is not wanted any longer.
     fn lights(&self, on: bool) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let asked = self.lights_asked.fetch_add(1, Ordering::SeqCst) + 1;
+        let superseded = || self.lights_asked.load(Ordering::SeqCst) != asked;
         // (The state is not held while OpenRGB is asked: that may take a while.)
         let _one = self.lighting.lock().unwrap();
+        if superseded() {
+            return Ok(());
+        }
         self.refresh();
         let mut light = self.light.lock().unwrap().clone();
         if light.effect == Effect::Heat {
@@ -229,7 +239,16 @@ impl Helper {
         // A laptop whose keys' light is set here has that for its lights: OpenRGB is not asked there (it knows
         // few laptops, and not starting on one must not stand for the keys' light not having been set). With no
         // OpenRGB on this PC, the lights it would set are left to their makers' programs: there is still the rest.
-        let set = if lights_are_keys() || lights::program(&self.config).is_none() { Ok(0) } else { lights::set(&self.config, on, &light).map_err(|error| error.to_string()) };
+        let set = if lights_are_keys() || lights::program(&self.config).is_none() { Ok(Some(0)) } else { lights::set(&self.config, on, &light, &superseded).map_err(|error| error.to_string()) };
+        // (Given up: the one asked since says how it went.)
+        let set = match set {
+            Ok(None) => {
+                let _ = cooler.join();
+                return Ok(());
+            }
+            Ok(Some(devices)) => Ok(devices),
+            Err(error) => Err(error),
+        };
         if let Ok(devices) = set {
             if !lights_are_keys() && lights::program(&self.config).is_some() {
                 self.state.lock().unwrap().devices = Some(devices);
@@ -242,6 +261,13 @@ impl Helper {
         // (The OpenRGB that set them stays: some devices fall back to their own light once it goes, OpenRGB having
         // kept them as it set them.)
         Ok(())
+    }
+
+    /// Whether the lights were asked for since this was called.
+    fn lights_wanted_since(&self) -> impl Fn() -> bool + '_ {
+        use std::sync::atomic::Ordering;
+        let asked = self.lights_asked.load(Ordering::SeqCst);
+        move || self.lights_asked.load(Ordering::SeqCst) != asked
     }
 
     /// OpenRGB started afresh, if a maker's program has taken the lights
@@ -270,7 +296,7 @@ impl Helper {
                 light.color = heat(celsius);
             }
         }
-        if let Err(error) = lights::set(&self.config, on, &light) {
+        if let Err(error) = lights::set(&self.config, on, &light, &self.lights_wanted_since()) {
             journal::note(format!("the lights were not put back: {error}"));
         }
     }
@@ -294,7 +320,7 @@ impl Helper {
         if last.as_ref() == Some(&color) {
             return;
         }
-        let set = if lights_are_keys() { keys::colour(shown(&warm), keys::STEADY) } else { lights::set(&self.config, true, &warm).is_ok() };
+        let set = if lights_are_keys() { keys::colour(shown(&warm), keys::STEADY) } else { lights::set(&self.config, true, &warm, &self.lights_wanted_since()).is_ok_and(|set| set.is_some()) };
         if set {
             *last = Some(color);
         }
@@ -1522,7 +1548,7 @@ fn main() -> std::io::Result<()> {
         }
     }
     let state = State { lights: lit_at_start(config.lights_raised, config.lit, lights::lit), ..State::default() };
-    let helper = Arc::new(Helper { light: Mutex::new(config.light.clone()), colours: Mutex::new(config.colours.clone()), keys: Mutex::new(config.keys), phones: Mutex::new((None, Vec::new())), config, state: Mutex::new(state), lighting: Mutex::new(()), stale: std::sync::atomic::AtomicBool::new(false), nighting: Mutex::new(()), session, callers: Mutex::default(), across });
+    let helper = Arc::new(Helper { light: Mutex::new(config.light.clone()), colours: Mutex::new(config.colours.clone()), keys: Mutex::new(config.keys), phones: Mutex::new((None, Vec::new())), config, state: Mutex::new(state), lighting: Mutex::new(()), lights_asked: Default::default(), stale: std::sync::atomic::AtomicBool::new(false), nighting: Mutex::new(()), session, callers: Mutex::default(), across });
     // (A media key pressed for a paired PC's control: as for a phone's.)
     let pressing = helper.clone();
     let _ = nearby::pcs::KEY_PRESSED.set(Box::new(move || pressing.key_pressed()));
@@ -1687,7 +1713,7 @@ mod tests {
     /// A helper of `config`, as `main` makes one (nothing started with it).
     fn helper(config: super::Config) -> std::sync::Arc<super::Helper> {
         use std::sync::Mutex;
-        std::sync::Arc::new(super::Helper { light: Mutex::new(config.light.clone()), colours: Mutex::new(None), keys: Mutex::new(None), phones: Mutex::new((None, Vec::new())), config, state: Mutex::default(), lighting: Mutex::new(()), stale: std::sync::atomic::AtomicBool::new(false), nighting: Mutex::new(()), session: "s".into(), callers: Mutex::default(), across: None })
+        std::sync::Arc::new(super::Helper { light: Mutex::new(config.light.clone()), colours: Mutex::new(None), keys: Mutex::new(None), phones: Mutex::new((None, Vec::new())), config, state: Mutex::default(), lighting: Mutex::new(()), lights_asked: Default::default(), stale: std::sync::atomic::AtomicBool::new(false), nighting: Mutex::new(()), session: "s".into(), callers: Mutex::default(), across: None })
     }
 
     /// What `helper` answers `request`, sent to it over the loopback as it came.
