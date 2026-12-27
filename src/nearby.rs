@@ -131,6 +131,8 @@ pub enum Sending {
     #[serde(rename = "sending")]
     Going { done: u64, of: u64 },
     Sent,
+    /// Over, `sent` of the `of` things offered taken there: its user did not take the others.
+    SentPart { sent: usize, of: usize },
     Refused,
     /// The device is receiving another sending.
     Busy,
@@ -147,6 +149,14 @@ impl Sending {
     /// Whether it is over: sent, or not to be.
     pub fn over(&self) -> bool {
         !matches!(self, Sending::Waiting | Sending::Held | Sending::Going { .. } | Sending::Pin { .. })
+    }
+}
+
+/// What is said of a sending over, `sent` of its `of` things taken.
+pub fn sent_part(lang: crate::ui::text::Lang, sent: usize, of: usize) -> String {
+    match lang {
+        crate::ui::text::Lang::Zh => format!("已发送 {sent} 个，共 {of} 个"),
+        crate::ui::text::Lang::En => format!("Sent {sent} of {of}"),
     }
 }
 
@@ -1116,7 +1126,8 @@ pub(crate) fn real(path: &Path) -> Option<PathBuf> {
 }
 
 /// The receipts written in `folder` (the helper's: see `helper_folder`), the oldest first, each with where it is. One
-/// that is not sound is noted and taken away (nothing would ever take it in).
+/// that is not sound is noted and taken away (nothing would ever take it in). One that is broken is noted and set aside: the
+/// helper keeps what came while it is there.
 pub fn receipts(folder: &Path) -> Vec<(PathBuf, Receipt)> {
     let Ok(entries) = std::fs::read_dir(folder.join("receipts")) else { return Vec::new() };
     let mut found: Vec<(PathBuf, Receipt)> = entries
@@ -1127,7 +1138,12 @@ pub fn receipts(folder: &Path) -> Vec<(PathBuf, Receipt)> {
             let read = std::fs::read(&path).ok()?;
             match serde_json::from_slice::<Receipt>(&read) {
                 Ok(receipt) if receipt.sound() => Some((path, receipt)),
-                _ => {
+                Err(error) => {
+                    crate::journal::note(format!("nearby: a broken receipt was set aside, what it names stays in the inbox ({}: {error})", path.display()));
+                    let _ = std::fs::rename(&path, path.with_extension("broken"));
+                    None
+                }
+                Ok(_) => {
                     crate::journal::note(format!("nearby: a receipt that is not as the helper writes them was taken away ({})", path.display()));
                     let _ = std::fs::remove_file(&path);
                     None
@@ -1294,6 +1310,24 @@ mod tests {
         assert!(words.sound());
         assert!(!Receipt { words: vec!["x".into()], ..receipt("c3d4", &["0f3a9c.jpg"]) }.sound());
         assert!(!Receipt { words: vec!["x".repeat(MOST_WORDS + 1)], ..receipt("c3d4", &[]) }.sound());
+    }
+
+    /// Of the receipts there the sound ones are taken in. One that names what it may not goes, and one that is broken (a
+    /// power cut) is set aside once, for the helper to keep what came by.
+    #[test]
+    fn a_broken_receipt_is_set_aside() {
+        let folder = std::env::temp_dir().join(format!("glance-receipts-{}", std::process::id()));
+        let at = |name: &str| folder.join("receipts").join(name);
+        std::fs::create_dir_all(folder.join("receipts")).unwrap();
+        let written = |file: &str| serde_json::json!({ "session": "a1b2", "from": { "alias": "Fold", "fingerprint": "AB", "verified": true, "address": "127.0.0.1" }, "files": [{ "file": file, "name": "a.jpg", "size": 3 }], "at": 1 }).to_string();
+        std::fs::write(at("whole.json"), written("0f3a9c.jpg")).unwrap();
+        std::fs::write(at("wrong.json"), written("..\\x")).unwrap();
+        std::fs::write(at("cut.json"), [0u8; 200]).unwrap();
+        for _ in 0..2 {
+            assert_eq!(receipts(&folder).iter().map(|(path, _)| path.clone()).collect::<Vec<_>>(), [at("whole.json")]);
+            assert_eq!(["wrong.json", "wrong.broken", "cut.json", "cut.broken"].map(|name| at(name).exists()), [false, false, false, true]);
+        }
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     /// The pipes are made once (none made again while they are), and the helper opens them as it does (writing the

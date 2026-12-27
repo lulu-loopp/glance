@@ -36,6 +36,8 @@ pub enum State {
     Held,
     Sending { done: u64, of: u64 },
     Sent,
+    /// Over, `sent` of the `of` things offered taken there: its user did not take the others.
+    SentPart { sent: usize, of: usize },
     /// Its user turned it down.
     Refused,
     /// It is receiving another sending.
@@ -602,7 +604,8 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
     };
     match status {
         200 => {}
-        204 => return Ok(Some(State::Sent)),
+        // (Nothing is to come there: words alone, it has whole from the offer. Of anything else its user took nothing.)
+        204 => return Ok(Some(if matches!(outgoing, [Outgoing::Words { .. }]) { State::Sent } else { State::Refused })),
         403 => return Ok(Some(State::Refused)),
         409 | 429 => return Ok(Some(State::Busy)),
         other => return Ok(Some(State::Failed { why: format!("the offer was answered {other}") })),
@@ -610,16 +613,19 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
     let answer: Value = serde_json::from_slice(&body).map_err(std::io::Error::other)?;
     let session = answer.get("sessionId").and_then(Value::as_str).ok_or_else(|| std::io::Error::other("no session"))?.to_string();
     let tokens = answer.get("files").and_then(Value::as_object).cloned().unwrap_or_default();
-    let of: u64 = files.iter().filter(|(id, ..)| tokens.contains_key(id)).map(|(_, _, size, ..)| size).sum();
+    // (A thing the device did not want has no token: left out.)
+    let taken: Vec<_> = files.iter().filter_map(|(id, _, size, _, _, thing)| Some((id, *size, thing, tokens.get(id)?.as_str()?))).collect();
+    if taken.is_empty() {
+        return Ok(Some(State::Refused));
+    }
+    let of: u64 = taken.iter().map(|(_, size, ..)| size).sum();
     let mut done = 0u64;
     let mut told = Instant::now();
     tell(State::Sending { done, of });
-    for (id, _, size, _, _, thing) in &files {
-        // (A file the device did not want has no token: left out.)
-        let Some(token) = tokens.get(id).and_then(Value::as_str) else { continue };
+    for &(id, size, thing, token) in &taken {
         let mut stream = connect(own, device.address, device.port, device.https, &device.fingerprint, ANSWER)?;
         let path_query = format!("{API}/upload?sessionId={}&fileId={}&token={}", http::escaped(&session), http::escaped(id), http::escaped(token));
-        http::ask(&mut stream, "POST", &path_query, &host, *size, false)?;
+        http::ask(&mut stream, "POST", &path_query, &host, size, false)?;
         // (Words the device keeps as a file: their own bytes, as UTF-8.)
         let mut from: Box<dyn Read> = match thing {
             Outgoing::File { path, .. } => Box::new(std::fs::File::open(path)?),
@@ -650,7 +656,7 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
             return Ok(Some(State::Failed { why: format!("a file was answered {}", head.status) }));
         }
     }
-    Ok(Some(State::Sent))
+    Ok(Some(if taken.len() == files.len() { State::Sent } else { State::SentPart { sent: taken.len(), of: files.len() } }))
 }
 
 #[cfg(test)]

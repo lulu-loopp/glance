@@ -102,13 +102,15 @@ impl Drop for Used<'_> {
 
 impl Across {
     /// This PC across networks, as `me` (its nearby certificate), its meet secret kept in `folder` (drawn now where none
-    /// is kept: the paired devices learn its room as they next ask).
+    /// is kept: the paired devices learn its room as they next ask). One that is there and cannot be read stays: the one
+    /// drawn is this run's alone.
     pub fn in_folder(folder: &Path, me: Identity) -> Across {
         let at = folder.join(SECRET);
-        let kept = std::fs::read_to_string(&at).ok().and_then(|text| Secret::from_hex(text.trim()));
+        let read = super::private::kept(&at);
+        let kept = read.as_ref().ok().and_then(|read| read.as_deref()).and_then(|bytes| std::str::from_utf8(bytes).ok()).and_then(|text| Secret::from_hex(text.trim()));
         let secret = kept.unwrap_or_else(|| {
             let drawn = Secret::draw();
-            if let Err(error) = std::fs::create_dir_all(folder).and_then(|()| std::fs::write(&at, drawn.hex())) {
+            if let Err(error) = read.and_then(|_| super::private::folder(folder)).and_then(|()| super::private::write(&at, drawn.hex().as_bytes())) {
                 crate::journal::note(format!("across: the meet secret was not kept ({error})"));
             }
             drawn

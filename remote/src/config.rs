@@ -353,7 +353,12 @@ impl Config {
         let path = path();
         std::fs::create_dir_all(path.parent().unwrap())?;
         let beside = path.with_extension("json.new");
-        std::fs::write(&beside, serde_json::to_string_pretty(self).unwrap())?;
+        // (On the disk before it takes the old one's place: a power cut leaves one of the two whole, and with it every
+        // phone and PC paired.)
+        let mut file = std::fs::File::create(&beside)?;
+        std::io::Write::write_all(&mut file, serde_json::to_string_pretty(self).unwrap().as_bytes())?;
+        file.sync_all()?;
+        drop(file);
         std::fs::rename(beside, path)
     }
 }

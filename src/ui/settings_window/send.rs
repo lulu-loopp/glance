@@ -913,6 +913,7 @@ impl Ui {
                     (Cow::Owned(format!("{}%", (part * 100.0).round() as u32)), false, Some(*job), Some(part))
                 }
                 Sending::Sent => (Cow::Borrowed(pick(lang, "已发送", "Sent")), true, None, None),
+                Sending::SentPart { sent, of } => (Cow::Owned(crate::nearby::sent_part(lang, *sent, *of)), false, None, None),
                 Sending::Refused => (Cow::Borrowed(pick(lang, "对方已拒绝", "Declined")), false, None, None),
                 Sending::Busy => (Cow::Borrowed(pick(lang, "对方正在接收其他文件", "Busy receiving other files")), false, None, None),
                 Sending::Pin { .. } => (Cow::Borrowed(pick(lang, "需要 PIN 码", "PIN required")), false, Some(*job), None),

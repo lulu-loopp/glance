@@ -32,11 +32,12 @@ pub struct Own {
 }
 
 impl Own {
-    /// The certificate kept in `folder`, or one made now and kept there (none could be read: one made anew, and this
-    /// PC is a new device to those that knew it).
+    /// The certificate kept in `folder`, or one made now and kept there: there was none, or what is there is not whole
+    /// (one of the two is gone, or they are no pair), and this PC is a new device to those that knew it. One that is there
+    /// and cannot be read stays, and is this PC's once it can be: there is none till then.
     pub fn in_folder(folder: &Path) -> std::io::Result<Own> {
         let (cert_at, key_at) = (folder.join(CERT), folder.join(KEY));
-        if let (Ok(cert), Ok(key)) = (std::fs::read(&cert_at), std::fs::read(&key_at)) {
+        if let (Some(cert), Some(key)) = (super::private::kept(&cert_at)?, super::private::kept(&key_at)?) {
             if let Some(own) = Own::of(cert, key) {
                 return Ok(own);
             }
@@ -254,10 +255,45 @@ mod tests {
         assert_eq!(made.fingerprint, again.fingerprint);
         assert_eq!(made.fingerprint.len(), 64);
         assert!(made.fingerprint.chars().all(|c| c.is_ascii_digit() || ('A'..='F').contains(&c)));
-        // One that cannot be read is made anew.
+        // One that is broken is made anew.
         std::fs::write(folder.join(KEY), b"broken").unwrap();
         let anew = Own::in_folder(&folder).unwrap();
         assert_ne!(anew.fingerprint, made.fingerprint);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    /// One that is there and cannot be read (here a folder by its name) is not made anew in its place: this PC is itself
+    /// again once it can be. The meet secret beside it is the same then too.
+    #[test]
+    fn a_certificate_that_cannot_be_read_is_not_replaced() {
+        let folder = crate::test_path("nearby-cert-unread");
+        let _ = std::fs::remove_dir_all(&folder);
+        let made = Own::in_folder(&folder).unwrap();
+        let room = |own: &Own| super::super::across::Across::in_folder(&folder, own.identity()).room;
+        let kept = room(&made);
+        let secret = std::fs::read_dir(&folder).unwrap().flatten().map(|entry| entry.file_name().into_string().unwrap()).find(|name| name != CERT && name != KEY).unwrap();
+        for name in [KEY, CERT, &secret] {
+            let (at, aside) = (folder.join(name), folder.join("aside"));
+            std::fs::rename(&at, &aside).unwrap();
+            std::fs::create_dir(&at).unwrap();
+            match Own::in_folder(&folder) {
+                Ok(own) => assert!(name == secret && room(&own) != kept),
+                Err(error) => assert!(name != secret && error.to_string().contains(name), "{error}"),
+            }
+            assert!(at.is_dir());
+            std::fs::remove_dir(&at).unwrap();
+            std::fs::rename(&aside, &at).unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let open = |mode| std::fs::set_permissions(&at, std::fs::Permissions::from_mode(mode)).unwrap();
+                open(0);
+                assert!(name == secret || Own::in_folder(&folder).is_err_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied));
+                open(0o600);
+            }
+            let again = Own::in_folder(&folder).unwrap();
+            assert!(again.fingerprint == made.fingerprint && room(&again) == kept, "{name}");
+        }
         let _ = std::fs::remove_dir_all(&folder);
     }
 }

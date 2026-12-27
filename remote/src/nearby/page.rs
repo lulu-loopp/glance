@@ -194,6 +194,10 @@ impl Receiver {
         if at != incoming.done {
             return Err((409, "not the piece that comes next"));
         }
+        if incoming.pieces.is_none() {
+            receiving.begins(file)?;
+        }
+        let incoming = receiving.files.get_mut(file).expect("the file is the session's");
         let writing = match incoming.pieces.as_mut() {
             Some(writing) => writing,
             None => incoming.pieces.insert(Writing::begin(&self.inbox)?),
@@ -203,8 +207,10 @@ impl Receiver {
             incoming.done = 0;
             return Err(refused);
         }
-        incoming.done = writing.done;
-        if incoming.done == size {
+        let done = writing.done;
+        receiving.reached(file, done);
+        if done == size {
+            let incoming = receiving.files.get_mut(file).expect("the file is the session's");
             let writing = incoming.pieces.take().expect("written in pieces");
             match writing.whole(size, None, &extension(&incoming.offered.name), &self.inbox) {
                 Ok(name) => receiving.came(file, name, &self.inbox, &self.receipts)?,
@@ -214,7 +220,6 @@ impl Receiver {
                 }
             }
         }
-        receiving.touched = Instant::now();
         receiving.came_so_far();
         let whole = receiving.whole();
         if whole || receiving.told.elapsed() >= PROGRESS_EVERY {
@@ -269,6 +274,9 @@ struct Offer {
     job: u64,
     sent: Vec<Sent>,
     fetched: Vec<u64>,
+    /// How much of each it fetched since it last began over, and when it fetched more of any than ever before.
+    round: Vec<u64>,
+    gained: Instant,
     going: Arc<Job>,
     told: Arc<dyn Told>,
     moved: Instant,
@@ -296,6 +304,30 @@ impl Offer {
 
     fn of(&self) -> u64 {
         self.sent.iter().map(|sent| sent.size).sum()
+    }
+
+    /// The page fetched thing `at` from byte `from` to `end`. It may begin over (its user has it try again), yet only within
+    /// `WAITS` of it having fetched anything new: one that never comes to its end would hold this PC for ever. A piece asked
+    /// for again, its answer lost, is nothing new.
+    fn moves(&mut self, at: usize, from: u64, end: u64) -> Result<(), Refused> {
+        let now = Instant::now();
+        let news = end > self.fetched[at];
+        if !self.begun || news {
+            (self.begun, self.moved, self.gained) = (true, now, now);
+            self.fetched[at] = self.fetched[at].max(end);
+            self.round[at] = end;
+        } else if from == self.round[at] && end > from {
+            self.moved = now;
+            self.round[at] = end;
+        } else if end != self.round[at] {
+            if self.gained.elapsed() > WAITS {
+                return Err((410, "the sending was cancelled"));
+            }
+            self.moved = now;
+            self.round.fill(0);
+            self.round[at] = end;
+        }
+        Ok(())
     }
 
     /// Whether it waited too long for its phone to fetch it (see `Pages::expire`).
@@ -341,7 +373,7 @@ impl Pages {
             }
         }
         let fetched = vec![0; sent.len()];
-        let offer = Offer { job, sent, fetched, going, told: told.clone(), moved: Instant::now(), progress: Instant::now(), begun: false, waits };
+        let offer = Offer { job, sent, round: fetched.clone(), fetched, gained: Instant::now(), going, told: told.clone(), moved: Instant::now(), progress: Instant::now(), begun: false, waits };
         if offer.listing().to_string().len() > LISTED_MOST {
             tell(State::Failed { why: "too many things to list for a phone at once".into() });
             return;
@@ -452,10 +484,7 @@ impl Pages {
             (None, Some(words)) => words.as_bytes()[from as usize..from as usize + wanted].to_vec(),
             (None, None) => unreachable!("a file or words"),
         };
-        let end = from + wanted as u64;
-        offer.fetched[at] = offer.fetched[at].max(end);
-        offer.moved = Instant::now();
-        offer.begun = true;
+        offer.moves(at, from, from + wanted as u64)?;
         if offer.progress.elapsed() >= PROGRESS_EVERY {
             offer.progress = Instant::now();
             offer.tell(State::Sending { done: offer.fetched.iter().sum(), of: offer.of() });
@@ -485,5 +514,56 @@ impl Pages {
             let state = if offered[&phone].going.cancelled() { State::Cancelled } else { State::Failed { why: "the phone did not take it".into() } };
             self.close(&mut offered, &phone, state);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct Nobody;
+
+    impl Told for Nobody {
+        fn ask(&self, _: &super::super::Asked) -> Option<super::super::Answer> {
+            None
+        }
+
+        fn withdraw(&self) {}
+
+        fn tell(&self, _: Event) {}
+
+        fn question(&self, _: &Value, _: Duration) -> Result<Value, super::super::Unreplied> {
+            Err(super::super::Unreplied::NoGlance)
+        }
+    }
+
+    /// A page may fetch what it is offered over again, to its end however long that takes, but not again and again without
+    /// anything new: then it is not served, and nothing of it holds this PC any longer.
+    #[test]
+    fn a_page_fetching_the_same_for_ever_is_given_up() {
+        let now = Instant::now();
+        let ago = now - WAITS - Duration::from_secs(1);
+        let sent = || Sent { path: None, words: Some("abcdef".into()), name: "a.txt".into(), size: 6, kind: "text/plain" };
+        let mut offer = Offer { job: 1, sent: vec![sent(), sent()], fetched: vec![0, 0], round: vec![0, 0], gained: ago, going: Arc::default(), told: Arc::new(Nobody), moved: ago, progress: now, begun: false, waits: WAITS };
+        let late = |offer: &mut Offer| (offer.moved, offer.gained) = (ago, ago);
+        offer.moves(0, 0, 3).unwrap();
+        assert!(!offer.waited_out() && offer.gained > ago);
+        offer.moves(0, 3, 6).unwrap();
+        offer.moves(1, 0, 3).unwrap();
+        // (Begun over, and gone on with, the second first.)
+        offer.moves(1, 0, 3).unwrap();
+        offer.moves(0, 0, 3).unwrap();
+        late(&mut offer);
+        offer.moves(0, 3, 6).unwrap();
+        assert!(!offer.waited_out() && offer.gained == ago);
+        // (A piece asked for again is served, and is nothing new.)
+        late(&mut offer);
+        offer.moves(0, 3, 6).unwrap();
+        assert!(offer.waited_out());
+        assert_eq!(offer.moves(0, 0, 3), Err((410, "the sending was cancelled")));
+        assert!(offer.waited_out());
+        // (What it never had is still fetched.)
+        offer.moves(1, 3, 6).unwrap();
+        assert!(!offer.waited_out() && offer.gained > ago);
     }
 }

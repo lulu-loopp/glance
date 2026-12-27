@@ -1489,7 +1489,14 @@ fn main() -> std::io::Result<()> {
     // (Kept once as this version keeps it: each phone with what it is told from the others by.)
     let _ = Config::change(|_| {});
     // This PC across networks (see `nearby::across`), as its nearby certificate.
-    let own = nearby::tls::Own::in_folder(&config::folder());
+    // (A certificate that is there and cannot be read, held by another program as Glance starts, is waited for a while.)
+    let waits_till = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let own = loop {
+        match nearby::tls::Own::in_folder(&config::folder()) {
+            Err(_) if std::time::Instant::now() < waits_till => std::thread::sleep(std::time::Duration::from_millis(500)),
+            own => break own,
+        }
+    };
     let across = own.as_ref().ok().map(|own| Arc::new(nearby::across::Across::in_folder(&config::folder(), own.identity())));
     // (The room kept from the start where a paired PC or a phone's app may knock at it: see `Helper::keep_room`. Before
     // nearby transfer starts: its first hellos keep the rooms between paired PCs, once this one is.)

@@ -164,7 +164,7 @@ fn a_sending_asked_about_and_taken_comes_whole() {
         assert!(zone.contains("ZoneId=3"));
     }
     assert!(files.iter().any(|file| file.file.ends_with(".jpg")));
-    assert!(std::fs::read_dir(both.receiver.inbox()).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().ends_with(".part")));
+    assert!(std::fs::read_dir(both.receiver.inbox()).unwrap().flatten().all(|entry| !entry.file_name().to_string_lossy().ends_with(UNFINISHED)));
     let kept = both.kept.lock().unwrap().clone();
     assert_eq!(kept.trusted.len(), 1);
     assert_eq!(kept.trusted[0].fingerprint, both.sender.fingerprint);
@@ -522,6 +522,11 @@ fn asking_for_a_pin(own: &tls::Own) -> Device {
 /// A device (on the loopback, by `own`'s certificate) that answers each request, come whole, with the status `answer`
 /// gives by its head.
 fn answering(own: &tls::Own, answer: impl Fn(&http::Head) -> u16 + Send + Sync + 'static) -> Device {
+    answering_with(own, move |head| (answer(head), None))
+}
+
+/// The same, answering with a status and what `answer` says beside it.
+fn answering_with(own: &tls::Own, answer: impl Fn(&http::Head) -> (u16, Option<String>) + Send + Sync + 'static) -> Device {
     let answer = Arc::new(answer);
     let listener = TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -533,11 +538,36 @@ fn answering(own: &tls::Own, answer: impl Fn(&http::Head) -> u16 + Send + Sync +
                 let mut stream = rustls::StreamOwned::new(rustls::ServerConnection::new(config).unwrap(), stream);
                 let Ok(Some(mut head)) = http::head(&mut stream, false) else { return };
                 let _ = http::Body::of(&mut head, &mut stream, false).and_then(|body| body.whole(1 << 20));
-                let _ = http::answer(&mut stream, answer(&head), None);
+                let (status, said) = answer(&head);
+                let _ = http::answer(&mut stream, status, said.as_deref());
             });
         }
     });
     Device { fingerprint: own.fingerprint.clone(), alias: "iPhone 15".into(), model: None, kind: Some("mobile".into()), address: IpAddr::from([127, 0, 0, 1]), port, https: true, glance: false, pairs: false, heard: Instant::now(), proven: false }
+}
+
+/// A device's user may take some of what is offered (LocalSend lets them pick) or none of it (answered as a message shown
+/// there is, that nothing is to come): only what was all taken is told as sent.
+#[test]
+fn what_was_not_taken_is_not_told_as_sent() {
+    let both = both("not-taken", None, Kept::default());
+    let some = files("not-taken", &[("a.txt", b"one"), ("b.txt", b"two")]);
+    let words = || link::Outgoing::Words { words: "hello".into(), name: "text.txt".into() };
+    let ends = |device: &Device, things: &[link::Outgoing]| {
+        let heard = Arc::new(Heard::default());
+        let told: Arc<dyn Told> = heard.clone();
+        send::send(&both.sender, &both.receiver.info, device, things, 1, &told, &send::Job::default());
+        let last = heard.events.lock().unwrap().iter().rev().find_map(|event| match event { Event::Sending { state, .. } => Some(state.clone()), _ => None });
+        last.unwrap()
+    };
+    let nothing_to_come = answering(&both.sender, |_| 204);
+    assert_eq!(ends(&nothing_to_come, &[words()]), send::State::Sent);
+    assert_eq!(ends(&nothing_to_come, &some), send::State::Refused);
+    assert_eq!(ends(&nothing_to_come, &[words(), some[0].clone()]), send::State::Refused);
+    let taking = |tokens: Value| answering_with(&both.sender, move |head| (200, head.path.ends_with("/prepare-upload").then(|| json!({ "sessionId": "s", "files": tokens }).to_string())));
+    assert_eq!(ends(&taking(json!({})), &some), send::State::Refused);
+    assert_eq!(ends(&taking(json!({ "f1": "t" })), &some), send::State::SentPart { sent: 1, of: 2 });
+    assert_eq!(ends(&taking(json!({ "f0": "t", "f1": "t" })), &some), send::State::Sent);
 }
 
 /// Gives the PINs in `given`, one each time a PIN is asked for (cancels the sending where none is left), and keeps the
@@ -581,12 +611,12 @@ fn a_pin_asked_for_is_given_and_tried_again() {
     let device = asking_for_a_pin(&tls::Own::in_folder(&dir.join("device")).unwrap());
     let own = tls::Own::in_folder(&dir.join("sender")).unwrap();
     let me = Info { alias: "Glance PC".into(), fingerprint: own.fingerprint.clone(), port: Some(1), ..Info::default() };
-    let paths = files("pin", &[("a.jpg", b"x")]);
+    let words = [link::Outgoing::Words { words: "hello".into(), name: "hello.txt".into() }];
     let send_giving = |given: Vec<&'static str>| {
         let job = Arc::new(send::Job::default());
         let giving = Arc::new(Giving { job: job.clone(), given: Mutex::new(given), states: Mutex::default() });
         let told: Arc<dyn Told> = giving.clone();
-        send::send(&own, &me, &device, &paths, 7, &told, &job);
+        send::send(&own, &me, &device, &words, 7, &told, &job);
         let states = giving.states.lock().unwrap().clone();
         states
     };
@@ -594,6 +624,27 @@ fn a_pin_asked_for_is_given_and_tried_again() {
     let began = Instant::now();
     assert_eq!(send_giving(Vec::new()).last(), Some(&send::State::Cancelled));
     assert!(began.elapsed() < Duration::from_secs(3));
+}
+
+/// A file that fails again and again, never further than before, holds the receiving only so long: begun over while something
+/// new came lately, then no more, and the receiving is given up as nothing comes. A file not begun yet still is.
+#[test]
+fn a_file_failing_again_and_again_is_given_up() {
+    let both = both("failing", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+    let (_, upload) = three_offered(&both);
+    let session = |change: &dyn Fn(&mut Session)| change(both.receiver.session.lock().unwrap().as_mut().expect("the receiving going on"));
+    let long_ago = Instant::now() - IDLE - Duration::from_secs(1);
+    session(&|session| session.gained = long_ago);
+    assert_eq!(without_certificate(&both, &upload("a"), b"hel").0, 400);
+    session(&|session| assert!(session.gained > long_ago));
+    assert_eq!(without_certificate(&both, &upload("a"), b"hell").0, 400);
+    session(&|session| session.gained = long_ago);
+    assert_eq!(without_certificate(&both, &upload("a"), b"hell").0, 403);
+    both.receiver.expire();
+    session(&|session| session.touched = long_ago);
+    both.receiver.expire();
+    assert!(both.receiver.session.lock().unwrap().is_none());
+    assert_eq!(came(&both.heard).unwrap().2.as_deref(), Some("nothing came for too long"));
 }
 
 /// Words sent as a message (one text "file", its words as its preview) are taken as words: asked about as any sending
@@ -819,6 +870,32 @@ fn an_adding_given_up_keeps_nothing() {
     assert!(there.receiver.devices_now().iter().all(|device| device.fingerprint != this.receiver.own.fingerprint));
 }
 
+/// However many devices are made up, only so many are known: those of other addresses still are, one that proves itself
+/// takes a made up one's place, and those paired or added are always known.
+#[test]
+fn devices_made_up_are_known_only_so_far() {
+    let this = both("made-up", None, Kept { on: true, ..Kept::default() });
+    let heard = |fingerprint: &str, address: [u8; 4], proven: bool| this.receiver.heard(&Info { alias: "PC".into(), fingerprint: fingerprint.into(), port: Some(53317), protocol: Some("https".into()), ..Info::default() }, IpAddr::from(address), proven.then_some(fingerprint));
+    let known = |fingerprint: &str| this.receiver.devices_now().iter().any(|device| device.fingerprint == fingerprint);
+    (0..100).for_each(|at| heard(&format!("A{at}"), [10, 0, 0, 66], false));
+    assert_eq!(this.receiver.devices_now().len(), KNOWN_EACH);
+    let told = this.heard.events.lock().unwrap().iter().filter(|event| matches!(event, Event::Devices { .. })).count();
+    assert_eq!(told, KNOWN_EACH);
+    heard("B", [10, 0, 0, 7], false);
+    heard("C", [10, 0, 0, 66], true);
+    assert!(known("B") && known("C") && !known("A0"));
+    assert_eq!(this.receiver.devices_now().len(), KNOWN_EACH + 1);
+    for at in 0..KNOWN {
+        heard(&format!("D{at}"), [10, 1, (at / 256) as u8, (at % 256) as u8], false);
+    }
+    assert_eq!(this.receiver.devices_now().len(), KNOWN);
+    heard("E", [10, 2, 0, 1], false);
+    assert!(!known("E"));
+    this.kept.lock().unwrap().paired.push(super::Paired { fingerprint: "E".into(), ..Default::default() });
+    heard("E", [10, 2, 0, 1], false);
+    assert!(known("E"));
+}
+
 /// A device no longer heard is let go once it has been quiet `discover::FRESH`, and Glance is told so (it lists it no
 /// longer, and shows a device added as not answering): nothing else need be heard first.
 #[test]
@@ -860,15 +937,19 @@ fn a_proven_sending_is_cancelled_by_its_own_device_alone() {
 }
 
 /// What the receipts name is known only where each could be read: one that could not (here a folder by a receipt's
-/// name) leaves what is in the inbox as it is; one written wrong names nothing; none there, nothing named.
+/// name) leaves what is in the inbox as it is, as does one broken, under either name; none there, nothing named.
 #[test]
 fn the_inbox_is_cleared_only_by_receipts_all_read() {
     let receipts = crate::test_path("receipts");
     let _ = std::fs::remove_dir_all(&receipts);
     assert_eq!(named_by_receipts(&receipts), Some(Default::default()));
     std::fs::create_dir_all(&receipts).unwrap();
-    std::fs::write(receipts.join("wrong.json"), b"{").unwrap();
-    assert_eq!(named_by_receipts(&receipts), Some(Default::default()));
+    for broken in ["wrong.json", "wrong.broken"] {
+        std::fs::write(receipts.join(broken), b"{").unwrap();
+        assert_eq!(named_by_receipts(&receipts), None, "{broken}");
+        std::fs::remove_file(receipts.join(broken)).unwrap();
+        assert_eq!(named_by_receipts(&receipts), Some(Default::default()));
+    }
     std::fs::create_dir_all(receipts.join("held.json")).unwrap();
     assert_eq!(named_by_receipts(&receipts), None);
     std::fs::remove_dir_all(&receipts).unwrap();
@@ -937,6 +1018,83 @@ fn a_sending_over_leaves_its_receipt_alone() {
         assert!(receipts(&both).iter().any(|receipt| receipt.session == session && receipt.files.len() == came));
     }
     assert_eq!(std::fs::read_dir(&both.receiver.receipts).unwrap().count(), 2);
+}
+
+/// The inbox's files, by their names there.
+fn in_the_inbox(both: &Both) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(both.receiver.inbox()).unwrap().flatten().map(|entry| entry.file_name().into_string().unwrap()).collect();
+    names.sort();
+    names
+}
+
+/// A receipt that cannot be written as its sending ends (the drive full, here a folder by its name) is written once it can
+/// be, Glance told of what came then, as this helper goes on or as the next one does: what came is there meanwhile.
+#[test]
+fn a_receipt_that_could_not_be_written_is_written_later() {
+    let both = both("receipt-later", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+    let told = |session: &str| both.heard.events.lock().unwrap().iter().filter_map(|event| matches!(event, Event::Came { session: its, .. } if its == session).then(|| if let Event::Came { files, .. } = event { files.len() } else { 0 })).collect::<Vec<_>>();
+    for by_the_next in [false, true] {
+        let (session, upload) = three_offered(&both);
+        let in_its_place = both.receiver.receipts.join(format!("{session}.json"));
+        std::fs::create_dir_all(&in_its_place).unwrap();
+        for id in ["a", "b", "c"] {
+            assert_eq!(without_certificate(&both, &upload(id), b"hello").0, 200);
+        }
+        both.receiver.expire();
+        assert_eq!((told(&session), in_the_inbox(&both).len()), (vec![0], 3), "over, and nothing to take in yet");
+        // (Started again while it cannot be written either: nothing of it goes, and that one writes it.)
+        let next = by_the_next.then(|| started_again(&both));
+        assert_eq!((told(&session), in_the_inbox(&both).len()), (vec![0], 3));
+        std::fs::remove_dir(&in_its_place).unwrap();
+        next.as_ref().unwrap_or(&both.receiver).expire();
+        assert_eq!(told(&session), [0, 3]);
+        let written = receipts(&both);
+        assert_eq!((written.len(), written[0].session.as_str(), written[0].files.len()), (1, session.as_str(), 3));
+        assert!(!both.receiver.receipts.join(format!("{session}.coming")).exists());
+        if by_the_next {
+            return;
+        }
+        std::fs::remove_dir_all(both.receiver.inbox()).unwrap();
+        std::fs::remove_file(&in_its_place).unwrap();
+    }
+}
+
+/// A receipt cut short (a power cut, by a version that did not see it onto the disk) takes no file with it as the helper
+/// starts again: what was written down as they came gives it anew, and without that what is in the inbox stays, but what
+/// was not whole.
+#[test]
+fn a_receipt_cut_short_takes_no_file_with_it() {
+    for as_it_came in [true, false] {
+        let both = both("cut-short", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+        let (session, upload) = three_offered(&both);
+        assert_eq!(without_certificate(&both, &upload("a"), b"hello").0, 200);
+        let (receipt, so_far) = (both.receiver.receipts.join(format!("{session}.json")), both.receiver.receipts.join(format!("{session}.coming")));
+        std::fs::write(&receipt, b"{\"session\":\"").unwrap();
+        if !as_it_came {
+            std::fs::remove_file(&so_far).unwrap();
+        }
+        let whole = in_the_inbox(&both);
+        std::fs::write(both.receiver.inbox().join("0123.part~"), b"hel").unwrap();
+        let _again = started_again(&both);
+        assert_eq!((in_the_inbox(&both), whole.len()), (whole.clone(), 1), "{as_it_came}");
+        if as_it_came {
+            assert_eq!((receipts(&both)[0].files.len(), so_far.exists()), (1, false));
+        }
+    }
+}
+
+/// A file its sender named as one half fetched (`film.part`) is a file as any other: come whole, it is there after the
+/// helper starts again, and what a helper that ended was writing is not.
+#[test]
+fn a_file_named_as_a_part_outlives_the_helper() {
+    let both = both("named-part", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+    assert_eq!(sent(&both, &files("named-part", &[("film.part", b"whole")])).last(), Some(&send::State::Sent));
+    let whole = in_the_inbox(&both);
+    assert!(whole.len() == 1 && whole[0].ends_with(".part"), "{whole:?}");
+    drop(Writing::begin(both.receiver.inbox()).unwrap());
+    assert_eq!(in_the_inbox(&both).len(), 2);
+    let _again = started_again(&both);
+    assert_eq!(in_the_inbox(&both), whole);
 }
 
 /// What cannot be written down for Glance is not answered as received: a file (its bytes gone again) nor words.

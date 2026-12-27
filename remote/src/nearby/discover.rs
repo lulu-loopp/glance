@@ -24,12 +24,74 @@ const BURST: [u64; 3] = [100, 500, 2000];
 const NETWORKS_EVERY: Duration = Duration::from_secs(15);
 /// A device is registered with at most this often (its announcements come in bursts).
 const REGISTER_EVERY: Duration = Duration::from_secs(5);
+/// How many announcements are heeded within a second, and how many of them from one address: a device sends three at a
+/// time, and what goes beyond is a program gone wrong, or meant to keep this PC busy.
+const HEEDED: usize = 256;
+const HEEDED_EACH: usize = 32;
+/// How many devices are registered with at once, and how many of them at one address. (One left out is registered with as it
+/// announces itself next.)
+const REGISTERING: usize = 32;
+const REGISTERING_EACH: usize = 4;
 
 pub struct Discovery {
     receiver: Arc<Receiver>,
     /// What announcements go out by (one socket, its network set before each), and the networks it goes out on.
     out: Mutex<(UdpSocket, Vec<Ipv4Addr>)>,
-    registered: Mutex<HashMap<String, Instant>>,
+    registered: Mutex<Registered>,
+}
+
+/// The devices registered with within `REGISTER_EVERY`, and how many are being registered with now, by their address.
+#[derive(Default)]
+struct Registered {
+    at: HashMap<String, Instant>,
+    going: HashMap<IpAddr, usize>,
+}
+
+impl Registered {
+    /// Whether the device of `fingerprint` at `address` is to be registered with now: not lately, and not with too many
+    /// others. It is going from then on, till it `ended`.
+    fn begins(&mut self, fingerprint: &str, address: IpAddr) -> bool {
+        self.at.retain(|_, at| at.elapsed() < REGISTER_EVERY);
+        let each = self.going.get(&address).copied().unwrap_or(0);
+        if self.at.contains_key(fingerprint) || each >= REGISTERING_EACH || self.going.values().sum::<usize>() >= REGISTERING {
+            return false;
+        }
+        self.at.insert(fingerprint.to_string(), Instant::now());
+        self.going.insert(address, each + 1);
+        true
+    }
+
+    fn ended(&mut self, address: IpAddr) {
+        let each = self.going.get_mut(&address).expect("one is going there");
+        *each -= 1;
+        if *each == 0 {
+            self.going.remove(&address);
+        }
+    }
+}
+
+/// The announcements heeded within the second begun at `since`, by the address they came from.
+struct Heeded {
+    since: Instant,
+    from: HashMap<IpAddr, usize>,
+}
+
+impl Heeded {
+    /// Whether another from `address` is heeded as it comes, `now`.
+    fn heeds(&mut self, address: IpAddr, now: Instant) -> bool {
+        if now.duration_since(self.since) >= Duration::from_secs(1) {
+            *self = Heeded { since: now, from: HashMap::new() };
+        }
+        if self.from.values().sum::<usize>() >= HEEDED {
+            return false;
+        }
+        let each = self.from.entry(address).or_default();
+        if *each >= HEEDED_EACH {
+            return false;
+        }
+        *each += 1;
+        true
+    }
 }
 
 /// The IPv4 addresses among `addresses`: the networks this PC announces itself on.
@@ -241,9 +303,13 @@ impl Discovery {
     /// Hears the group: each device known as it says, and one that announces itself registered with.
     fn hear(self: &Arc<Self>, socket: &Socket) {
         let mut packet = [std::mem::MaybeUninit::<u8>::uninit(); 4096];
+        let mut heeded = Heeded { since: Instant::now(), from: HashMap::new() };
         loop {
             let Ok((length, from)) = socket.recv_from(&mut packet) else { continue };
             let Some(from) = from.as_socket() else { continue };
+            if !heeded.heeds(from.ip(), Instant::now()) {
+                continue;
+            }
             let bytes: Vec<u8> = packet[..length].iter().map(|byte| unsafe { byte.assume_init() }).collect();
             let Ok(info) = serde_json::from_slice::<Info>(&bytes) else { continue };
             if info.fingerprint.is_empty() || info.fingerprint.eq_ignore_ascii_case(&self.receiver.info.fingerprint) {
@@ -251,20 +317,13 @@ impl Discovery {
             }
             self.receiver.heard(&info, from.ip(), None);
             let announced = info.announce.unwrap_or(false) || serde_json::from_slice::<serde_json::Value>(&bytes).ok().and_then(|value| value.get("announcement").and_then(serde_json::Value::as_bool)).unwrap_or(false);
-            if announced {
-                let fresh = {
-                    let mut registered = self.registered.lock().unwrap();
-                    let fresh = registered.get(&info.fingerprint).is_none_or(|at| at.elapsed() >= REGISTER_EVERY);
-                    if fresh {
-                        registered.insert(info.fingerprint.clone(), Instant::now());
-                    }
-                    fresh
-                };
-                if fresh {
-                    let registering = self.clone();
-                    let address = from.ip();
-                    std::thread::spawn(move || registering.register(address, &info));
-                }
+            let address = from.ip();
+            if announced && self.registered.lock().unwrap().begins(&info.fingerprint, address) {
+                let registering = self.clone();
+                std::thread::spawn(move || {
+                    registering.register(address, &info);
+                    registering.registered.lock().unwrap().ended(address);
+                });
             }
         }
     }
@@ -289,6 +348,30 @@ impl Discovery {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// However many devices a machine makes up, only so many of its announcements are heeded, and only so many of them
+    /// registered with at once, those of others still: nothing is kept of them once they are over.
+    #[test]
+    fn a_machine_making_up_devices_keeps_this_pc_busy_only_so_far() {
+        let (made_up, other) = (IpAddr::from([10, 0, 0, 66]), IpAddr::from([10, 0, 0, 7]));
+        let mut registered = Registered::default();
+        let begun = (0..1000).filter(|at| registered.begins(&format!("{at}"), made_up)).count();
+        assert_eq!(begun, REGISTERING_EACH);
+        assert!(registered.begins("AB", other) && !registered.begins("AB", other));
+        (0..begun).for_each(|_| registered.ended(made_up));
+        registered.ended(other);
+        registered.at.values_mut().for_each(|at| *at -= REGISTER_EVERY);
+        assert!(registered.begins("AB", other));
+        assert_eq!((registered.at.len(), registered.going.len()), (1, 1));
+
+        let began = Instant::now();
+        let mut heeded = Heeded { since: began, from: HashMap::new() };
+        assert_eq!((0..1000).filter(|_| heeded.heeds(made_up, began)).count(), HEEDED_EACH);
+        assert!(heeded.heeds(other, began));
+        assert!(heeded.heeds(made_up, began + Duration::from_secs(1)));
+        let many = (0..=255).flat_map(|c| (0..=255).map(move |d| IpAddr::from([10, 1, c, d])));
+        assert_eq!(many.filter(|address| heeded.heeds(*address, began + Duration::from_secs(1))).count(), HEEDED - 1);
+    }
 
     /// This PC announces itself as it tells of itself over HTTPS: a Glance PC that can pair, where else it is reached,
     /// on which port and how (else a PC heard only by its announcement is taken for one that cannot be paired).

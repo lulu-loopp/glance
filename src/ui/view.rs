@@ -6547,6 +6547,7 @@ fn sending_said(sending: &crate::nearby::Sending, lang: Lang) -> String {
             format!("{} {per_cent}%", lang.pick("正在发送", "Sending"))
         }
         Sending::Sent => lang.pick("已发送", "Sent").into(),
+        Sending::SentPart { sent, of } => crate::nearby::sent_part(lang, *sent, *of).into(),
         Sending::Refused => lang.pick("对方已拒绝", "Declined").into(),
         Sending::Busy => lang.pick("对方正忙", "Busy").into(),
         Sending::Pin { .. } => lang.pick("需要 PIN 码", "PIN required").into(),
