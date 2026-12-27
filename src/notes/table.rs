@@ -266,6 +266,16 @@ pub fn cell_of(table: &Table, at: usize) -> Option<(usize, usize)> {
     table.rows.iter().enumerate().find_map(|(row, cells)| cells.iter().position(|cell| cell.written && cell.room.start <= at && at <= cell.room.end).map(|column| (row, column)))
 }
 
+/// A cell's `words` as they are written before the unit `after` them: a space more where they end in a backslash that would
+/// make the pipe there one of their own, and the next cell's words theirs.
+pub fn before(mut words: String, after: Option<u16>) -> String {
+    let escapes = words.bytes().rev().take_while(|byte| *byte == b'\\').count() % 2 == 1;
+    if escapes && after == Some(u16::from(b'|')) {
+        words.push(' ');
+    }
+    words
+}
+
 /// What is done to a table's rows and columns, at one of its cells (see `changed`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Change {
@@ -500,5 +510,14 @@ mod tests {
         let units: Vec<u16> = one.encode_utf16().collect();
         let (edit, to) = super::changed(&units, &tables(one)[0], (0, 0), Change::TakeColumn).unwrap();
         assert_eq!((edit.range, edit.with.as_str(), to), (0..one.len(), "", None));
+    }
+
+    /// A cell that comes to end in a backslash, in a table with no spaces round its words, leaves the next cell its own.
+    #[test]
+    fn a_backslash_does_not_take_the_next_cell() {
+        assert_eq!(before("C:\\".into(), Some(124)), "C:\\ ");
+        for (words, after) in [("C:\\", Some(32)), ("C:\\", None), ("C:\\\\", Some(124)), ("a\\|b", Some(124)), ("", Some(124))] {
+            assert_eq!(before(words.into(), after), words);
+        }
     }
 }

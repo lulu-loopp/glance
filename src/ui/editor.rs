@@ -313,8 +313,9 @@ impl Editor {
         let mut rich = self.streamed(SF_RTF);
         rich.push(0);
         let rich_format = unsafe { windows::Win32::System::DataExchange::RegisterClipboardFormatW(windows::core::w!("Rich Text Format")) };
-        crate::clipboard::put(self.kept.hwnd, &[(crate::clipboard::TEXT, crate::clipboard::utf16_z(&words)), (rich_format, rich)]);
-        if cut {
+        let there = crate::clipboard::put(self.kept.hwnd, &[(crate::clipboard::TEXT, crate::clipboard::utf16_z(&words)), (rich_format, rich)]);
+        // (Not on the clipboard, held by another program, it stays where it is: cut, it would be nowhere.)
+        if cut && there {
             self.answer(EM_STOPGROUPTYPING, WPARAM(0), LPARAM(0));
             // (Undone as one: EM_REPLACESEL's WPARAM.)
             let none = [0u16];

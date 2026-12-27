@@ -1178,6 +1178,8 @@ impl Writing {
         }
         let Some(cell) = self.laid.get(nth).and_then(|(table, _)| table.rows.get(row)?.get(column)).cloned() else { return };
         let with = into_cell(&editor.words());
+        let after = if with.ends_with('\\') { self.editor.text().encode_utf16().nth(cell.words.end) } else { None };
+        let with = crate::notes::table::before(with, after);
         let (range, grown) = (cell.words.clone(), with.encode_utf16().count() as isize - cell.words.len() as isize);
         let kept = |at: i32| {
             let at = at.max(0) as usize;
