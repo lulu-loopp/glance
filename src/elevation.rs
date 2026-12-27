@@ -48,7 +48,7 @@ use windows::Win32::System::Registry::{
     REG_OPTION_NON_VOLATILE, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::TaskScheduler::{
-    IExecAction, IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_ENUM_HIDDEN,
+    IExecAction, IRegisteredTask, ITaskFolder, ITaskService, TaskScheduler, TASK_CREATE_OR_UPDATE, TASK_ENUM_HIDDEN, TASK_STATE_RUNNING,
     TASK_LOGON_INTERACTIVE_TOKEN,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
@@ -1878,6 +1878,12 @@ fn remote_task_xml(helper: &Path) -> String {
 /// Whether this account's task runs the remote at `helper`.
 pub fn remote_enabled(helper: &Path) -> bool {
     task_program(&remote_task()).is_some_and(|program| same_path(Path::new(&program), helper))
+}
+
+/// Whether this account's task runs the helper now.
+pub fn remote_runs() -> bool {
+    let Some(folder) = task_folder() else { return false };
+    unsafe { folder.GetTask(&BSTR::from(remote_task())).and_then(|task| task.State()) }.is_ok_and(|state| state == TASK_STATE_RUNNING)
 }
 
 /// Turns the helper of the phone remote and nearby transfer on (its task registered, and run anew now: one running is

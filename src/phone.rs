@@ -565,34 +565,38 @@ pub fn turn_sending(on: bool) -> bool {
 /// and send to it, and new ones pair with it, while the remote or nearby receiving is on) and devices nearby (`nearby`,
 /// receiving or sending), and closed for what it does not do (see `set`): each rule made anew, as it is now.
 fn open_firewall(helper: &Path, phones: bool, nearby: bool) {
-    let program = format!("program={}", helper.display());
     for (rule, wanted) in [(RULE, phones), (NEARBY_RULE, nearby)] {
-        let name = format!("name={rule}");
-        // (Whatever rule of that name there was goes first: one, and current.)
-        firewall(&["delete", "rule", &name]);
-        if !wanted {
-            continue;
-        }
-        let open = |protocol: &str, port: Option<&str>, from: &str| {
-            let port = port.map(|port| format!("localport={port}"));
-            let mut arguments = vec!["add", "rule", &name, "dir=in", "action=allow", protocol];
-            arguments.extend(port.as_deref());
-            arguments.extend([from, "profile=any", &program]);
-            firewall(&arguments);
-        };
-        if rule == RULE {
-            // (What phones ask of it, from any address: a phone on another network, as across a campus, reaches it by
-            // its IPv6 address, and nothing is done for one that does not sign with a key it paired by. Their looking
-            // for it when its address has changed: the local network's alone, as that is where it is looked for.)
-            open("protocol=TCP", Some(&PORT.to_string()), "remoteip=any");
-            open("protocol=UDP", Some(&PORT.to_string()), "remoteip=localsubnet");
-        } else {
-            // (What devices send and ask of it: from any address on its own ports, from the local network on another
-            // it receives on where all of those were taken; and their saying they are there.)
-            open("protocol=TCP", Some(NEARBY_OWN_PORTS), "remoteip=any");
-            open("protocol=TCP", None, "remoteip=localsubnet");
-            open("protocol=UDP", Some(&NEARBY_PORT.to_string()), "remoteip=localsubnet");
-        }
+        open_rule(helper, rule, wanted);
+    }
+}
+
+/// One of its rules made anew, open where `wanted`.
+fn open_rule(helper: &Path, rule: &str, wanted: bool) {
+    let (program, name) = (format!("program={}", helper.display()), format!("name={rule}"));
+    // (Whatever rule of that name there was goes first: one, and current.)
+    firewall(&["delete", "rule", &name]);
+    if !wanted {
+        return;
+    }
+    let open = |protocol: &str, port: Option<&str>, from: &str| {
+        let port = port.map(|port| format!("localport={port}"));
+        let mut arguments = vec!["add", "rule", &name, "dir=in", "action=allow", protocol];
+        arguments.extend(port.as_deref());
+        arguments.extend([from, "profile=any", &program]);
+        firewall(&arguments);
+    };
+    if rule == RULE {
+        // (What phones ask of it, from any address: a phone on another network, as across a campus, reaches it by
+        // its IPv6 address, and nothing is done for one that does not sign with a key it paired by. Their looking
+        // for it when its address has changed: the local network's alone, as that is where it is looked for.)
+        open("protocol=TCP", Some(&PORT.to_string()), "remoteip=any");
+        open("protocol=UDP", Some(&PORT.to_string()), "remoteip=localsubnet");
+    } else {
+        // (What devices send and ask of it: from any address on its own ports, from the local network on another
+        // it receives on where all of those were taken; and their saying they are there.)
+        open("protocol=TCP", Some(NEARBY_OWN_PORTS), "remoteip=any");
+        open("protocol=TCP", None, "remoteip=localsubnet");
+        open("protocol=UDP", Some(&NEARBY_PORT.to_string()), "remoteip=localsubnet");
     }
 }
 
@@ -615,14 +619,58 @@ fn opened(remote: bool, nearby: bool, send: bool, pcs: bool) -> (bool, bool) {
     (remote || nearby || send, nearby || send || pcs)
 }
 
+/// The helper of this PC, and what it wants of Windows.
+trait Helping {
+    /// One of its firewall rules made anew, open where `wanted`.
+    fn open(&self, rule: &str, wanted: bool);
+    /// Whether it runs now.
+    fn runs(&self) -> bool;
+    /// It stopped, and run anew where `on`: whether it is on then.
+    fn run_anew(&self, on: bool) -> bool;
+}
+
+struct Installed<'a>(&'a Path);
+
+impl Helping for Installed<'_> {
+    fn open(&self, rule: &str, wanted: bool) {
+        open_rule(self.0, rule, wanted);
+    }
+
+    fn runs(&self) -> bool {
+        // (Of this Glance: one its task runs from elsewhere is run from here instead.)
+        elevation::remote_enabled(self.0) && elevation::remote_runs()
+    }
+
+    fn run_anew(&self, on: bool) -> bool {
+        elevation::set_remote(self.0, on)
+    }
+}
+
+/// `helper`, which ran for `was` (phones, receiving, sending) and for PCs paired where `pcs`, run for `now`, as it was told,
+/// its two firewall rules open as `wanted` (see `opened`): whether it is on then. One that runs goes on running where it
+/// does as much then: only whether phones control this PC, and whether nearby transfer runs, are taken as it starts, the
+/// rest is looked at as it is wanted. Run anew, it would end what goes on with the PCs paired (a transfer, a view), and no
+/// longer know the devices it heard. Its firewall rules that stay as they are are left alone then, for the same reason.
+fn run_for(helper: &impl Helping, was: (bool, bool, bool), now: (bool, bool, bool), pcs: bool, wanted: (bool, bool)) -> bool {
+    let taken = |(remote, nearby, send): (bool, bool, bool)| (remote, nearby || send || pcs);
+    let on = now.0 || now.1 || now.2 || pcs;
+    let goes_on = on && taken(was) == taken(now) && helper.runs();
+    let open = opened(was.0, was.1, was.2, pcs);
+    for (rule, open, wanted) in [(RULE, open.0, wanted.0), (NEARBY_RULE, open.1, wanted.1)] {
+        if !goes_on || open != wanted {
+            helper.open(rule, wanted);
+        }
+    }
+    goes_on || helper.run_anew(on)
+}
+
 /// The helper set to run for phones (`remote`), for devices nearby to send to it (`nearby`), and to send to devices
 /// nearby while they may not (`send`), each as asked, or else as it is: told what it runs for, the firewall opened for
 /// it as each needs (closed as none does): to every address for phones while any is on (paired by a key, from another
 /// network too, by IPv6: see `opened`), and for what devices send and ask on the helper's own nearby ports (a device added by its address may be on another
 /// network, as across a campus: what a device not trusted sends is asked about, wherever it is), and to the local
 /// network on any other it receives on and for their saying they are there,
-/// and its task made and run anew while any is on (so it takes what it was told), else stopped and gone. Whether each
-/// is on then.
+/// and its task run while any is on (see `run_for`), else stopped and gone. Whether each is on then.
 fn set(remote: Option<bool>, nearby: Option<bool>, send: Option<bool>) -> (bool, bool, bool) {
     let Some(helper) = helper() else { return (false, false, false) };
     let running = elevation::remote_enabled(&helper);
@@ -635,8 +683,7 @@ fn set(remote: Option<bool>, nearby: Option<bool>, send: Option<bool>) -> (bool,
     // (Run for the PCs paired too: they view this PC, and it them, while nothing else is on.)
     let pcs = pcs_kept();
     let (phones, devices) = opened(remote, nearby, send, pcs);
-    open_firewall(&helper, phones, devices);
-    let is_on = elevation::set_remote(&helper, remote || nearby || send || pcs);
+    let is_on = run_for(&Installed(&helper), kept, (remote, nearby, send), pcs, (phones, devices));
     // Ended while it kept the screens dark its own way, it has not put them back: it is asked to now.
     if !is_on {
         let _ = asked(&helper, &["restore"]);
@@ -770,6 +817,78 @@ mod tests {
         assert!(lowered_as_glance_starts(true, || true));
         assert!(!lowered_as_glance_starts(true, || false));
         assert!(!lowered_as_glance_starts(false, || panic!("asked on a desktop")));
+    }
+
+    /// A helper that is none: whether it runs, how far the transfer going on in it is (ended with it), and what was asked of
+    /// Windows for it.
+    struct Pretended {
+        transfer: std::cell::Cell<Option<u32>>,
+        runs: std::cell::Cell<bool>,
+        asked: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl Pretended {
+        fn new(runs: bool) -> Pretended {
+            Pretended { transfer: std::cell::Cell::new(runs.then_some(0)), runs: std::cell::Cell::new(runs), asked: Default::default() }
+        }
+
+        /// Run for `now`, having run for `was`: what was asked of Windows for it, the transfer a little further where it goes on.
+        fn runs_for(&self, was: (bool, bool, bool), now: (bool, bool, bool), pcs: bool) -> Vec<String> {
+            assert_eq!(run_for(self, was, now, pcs, opened(now.0, now.1, now.2, pcs)), now.0 || now.1 || now.2 || pcs);
+            self.transfer.set(self.transfer.get().map(|done| done + 1));
+            self.asked.take()
+        }
+    }
+
+    impl Helping for Pretended {
+        fn open(&self, rule: &str, wanted: bool) {
+            self.asked.borrow_mut().push(format!("{rule} {}", if wanted { "open" } else { "closed" }));
+        }
+
+        fn runs(&self) -> bool {
+            self.runs.get()
+        }
+
+        fn run_anew(&self, on: bool) -> bool {
+            self.asked.borrow_mut().push(if on { "run anew" } else { "ended" }.into());
+            self.transfer.set(None);
+            self.runs.set(on);
+            on
+        }
+    }
+
+    const NOTHING: (bool, bool, bool) = (false, false, false);
+    const SENDING: (bool, bool, bool) = (false, false, true);
+
+    /// What goes on with a PC paired goes on as a page that lists the devices nearby opens and once it was left, receiving
+    /// turned on and off meanwhile. The phones' rule alone is opened, and closed, with it.
+    #[test]
+    fn a_transfer_with_a_paired_pc_goes_on_as_devices_are_looked_for() {
+        let helper = Pretended::new(true);
+        let (open, closed) = (format!("{RULE} open"), format!("{RULE} closed"));
+        assert_eq!(helper.runs_for(NOTHING, SENDING, true), [open.clone()], "the page opens");
+        assert_eq!(helper.runs_for(SENDING, NOTHING, true), [closed.clone()], "it was left");
+        assert_eq!(helper.runs_for(NOTHING, (false, true, false), true), [open]);
+        assert_eq!(helper.runs_for((false, true, false), NOTHING, true), [closed]);
+        assert_eq!(helper.transfer.get(), Some(4));
+        // (Phones controlling this PC, both rules are open already.)
+        assert!(helper.runs_for((true, false, false), (true, false, true), true).is_empty());
+        assert_eq!(helper.transfer.get(), Some(5));
+    }
+
+    /// What it takes as it starts, it is run anew for: nearby transfer to run or to run no longer, phones to control this
+    /// PC or not. So is one that does not run, though it is to.
+    #[test]
+    fn the_helper_is_run_anew_for_what_it_takes_as_it_starts() {
+        let (phones, devices) = (|on: bool| format!("{RULE} {}", if on { "open" } else { "closed" }), |on: bool| format!("{NEARBY_RULE} {}", if on { "open" } else { "closed" }));
+        let anew = "run anew".to_string();
+        let ran = |was, now, pcs| Pretended::new(true).runs_for(was, now, pcs);
+        assert_eq!(ran((true, false, false), (true, false, true), false), [phones(true), devices(true), anew.clone()]);
+        assert_eq!(ran((true, false, true), (true, false, false), false), [phones(true), devices(false), anew.clone()]);
+        assert_eq!(ran(NOTHING, (true, false, false), true), [phones(true), devices(true), anew.clone()]);
+        assert_eq!(ran((true, false, false), NOTHING, true), [phones(false), devices(true), anew.clone()]);
+        assert_eq!(ran(SENDING, NOTHING, false), [phones(false), devices(false), "ended".to_string()]);
+        assert_eq!(Pretended::new(false).runs_for(NOTHING, SENDING, true), [phones(true), devices(true), anew]);
     }
 
     /// A PC that only sends nearby opens its phones' rule too: what it sends a paired phone it does not reach is held
