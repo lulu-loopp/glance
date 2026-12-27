@@ -1159,7 +1159,8 @@ pub const FILE: &str = "recent.json";
 fn follow() {
     crate::settle::background("recent files");
     let folder = crate::settings::local_dir();
-    let mut kept: Kept = std::fs::read(folder.join(FILE)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+    // (Not to be read now, it is waited for: begun without it, the pins and the tags would be written over.)
+    let mut kept = crate::kept::waited(|| kept_in(&folder), |error| crate::journal::note(format!("recent files: what was kept cannot be read now ({error})")));
     let places = windows_places();
     let mut drives: Vec<os::Drive> = Vec::new();
     // (Never yet: an `Instant` counts from the PC's start, and an hour before it is none to be had in its first hour.)
@@ -1337,6 +1338,12 @@ fn follow() {
         }
         rest(pause(turn.elapsed(), more));
     }
+}
+
+/// What was kept in `folder` (see `keep`). An error: it is there and cannot be read now.
+#[cfg(windows)]
+fn kept_in(folder: &Path) -> std::io::Result<Kept> {
+    Ok(crate::kept::json(&folder.join(FILE))?.unwrap_or_default())
 }
 
 /// `kept` written in `folder`; whether it was.
@@ -1583,6 +1590,25 @@ mod os {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The list kept, held by another program as Glance starts, is not taken for an empty one: it is waited for.
+    #[cfg(windows)]
+    #[test]
+    fn the_list_kept_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = crate::test_path("recent-held");
+        let mut kept = Kept::default();
+        kept.volumes.push(('Q', "made-up".into()));
+        assert!(keep(&folder, &kept));
+        let held = std::fs::File::options().read(true).share_mode(0).open(folder.join(FILE)).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(300));
+            drop(held);
+        });
+        assert_eq!(crate::kept::waited(|| kept_in(&folder), |_| ()).volumes, kept.volumes);
+        release.join().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     fn places() -> Places {
         Places { downloads: Some(PathBuf::from(r"C:\Users\a\Downloads")), desktop: Some(PathBuf::from(r"C:\Users\a\Desktop")), screenshots: Some(PathBuf::from(r"C:\Users\a\Pictures\Screenshots")) }

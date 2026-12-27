@@ -758,7 +758,7 @@ fn run(asks: Receiver<Ask>) {
             crate::journal::note("station: its window could not be made; no station");
             return;
         };
-        let settings = crate::app().settings.lock().unwrap().station;
+        let settings = crate::settings::station(&crate::app().settings.lock().unwrap());
         // (What an earlier Glance wrote to send, its sendings long over.)
         let _ = std::fs::remove_dir_all(super::send::folder());
         let mut keep = Keep::open(Folder::own(), settings.rules(), settings.always_copy);
@@ -1245,7 +1245,7 @@ impl Station {
 
     /// The settings as they are now: the shelf's rules, and the clipboard listened to while Recently copied is on.
     fn follow_settings(&mut self) {
-        let settings = crate::app().settings.lock().unwrap().station;
+        let settings = crate::settings::station(&crate::app().settings.lock().unwrap());
         self.keep.rules = settings.rules();
         self.keep.always_copy = settings.always_copy;
         self.keep.nearby_folder = crate::app().settings.lock().unwrap().nearby_folder.clone();
@@ -1267,7 +1267,7 @@ impl Station {
     /// The clipboard changed (or was held by another as it did, and is read again): what is on it taken into Recently
     /// copied, unless it was taken already or the station put it there itself.
     fn copied(&mut self) {
-        let settings = crate::app().settings.lock().unwrap().station;
+        let settings = crate::settings::station(&crate::app().settings.lock().unwrap());
         if !settings.history {
             return;
         }
@@ -1330,7 +1330,7 @@ impl Station {
     fn show(&self) {
         // (What a device nearby may send it, as it has room now.)
         crate::nearby::room(self.keep.room_offered());
-        let settings = crate::app().settings.lock().unwrap().station;
+        let settings = crate::settings::station(&crate::app().settings.lock().unwrap());
         // (What no longer holds things together, gone or holding one, unfolded no more: holding more again, as it was.)
         let items = &self.keep.shelf.items;
         let mut unfolded = self.unfolded.clone();

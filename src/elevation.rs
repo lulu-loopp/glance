@@ -1287,16 +1287,42 @@ pub fn read_in_place(folder: &Path, name: &str, most: u64) -> Option<String> {
 
 /// Reads `name` in `folder` as `read_in_place` does, as it is (not text).
 pub fn read_bytes_in_place(folder: &Path, name: &str, most: u64) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let held = held_where_it_says(folder)?;
-    let mut file = Held::open(&folder.join(name))?;
-    if file.is_folder() || is_link(&folder.join(name)) || !file.lies_in(&held) {
-        return None;
+    looked_at_in_place(folder, name, most).ok()
+}
+
+/// The same, telling why it was not read: as Windows says (none there: `NotFound`), or, there and not one Glance wrote (a
+/// link, a folder, larger than `most`), `InvalidData`.
+fn looked_at_in_place(folder: &Path, name: &str, most: u64) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    let path = folder.join(name);
+    std::fs::symlink_metadata(&path)?;
+    let held = held_where_it_says(folder).ok_or_else(|| Error::new(ErrorKind::PermissionDenied, "not where its path says"))?;
+    let mut file = Held::try_open(&path)?;
+    if file.is_folder() || is_link(&path) || !file.lies_in(&held) {
+        return Err(Error::new(ErrorKind::InvalidData, "not a file of Glance's"));
     }
-    // Larger than `most`: not one Glance wrote, and not read whole.
     let mut bytes = Vec::new();
-    file.0.by_ref().take(most + 1).read_to_end(&mut bytes).ok()?;
-    (bytes.len() as u64 <= most).then_some(bytes)
+    file.0.by_ref().take(most + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > most {
+        return Err(Error::new(ErrorKind::InvalidData, "larger than Glance writes it"));
+    }
+    Ok(bytes)
+}
+
+/// What `name` in `folder` keeps, read as `read_in_place` does and as `understood` reads its words, as
+/// `crate::kept::read` tells it: none where there is none, or it is not one Glance wrote and is put aside as `aside`
+/// now. An error: it cannot be read now, or not be put aside, and is not to be written over.
+pub fn kept_in_place<T>(folder: &Path, name: &str, most: u64, aside: &str, understood: impl FnOnce(&str) -> Option<T>) -> std::io::Result<Option<T>> {
+    let read = match looked_at_in_place(folder, name, most) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() != std::io::ErrorKind::InvalidData => return Err(error),
+        read => read.ok(),
+    };
+    let kept = read.and_then(|bytes| understood(std::str::from_utf8(&bytes).ok()?));
+    if kept.is_none() {
+        put_aside_in_place(folder, name, aside)?;
+    }
+    Ok(kept)
 }
 
 /// Renames `name` in `folder` as `aside` (in place of one there), for Glance running elevated: the folder held and

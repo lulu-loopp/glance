@@ -1428,42 +1428,38 @@ fn own_folder_in(known: &windows::core::GUID) -> PathBuf {
 
 #[cfg(windows)]
 impl Settings {
-    /// A missing file means defaults. A file that does not read whole (written by a later version, or edited by
-    /// hand) keeps every part of it that does read, the rest as it would be without it (see `salvaged`); what was
-    /// left out is noted, and the file as it was kept beside it (`UNREAD`), as the next save writes over it. Numbers
-    /// outside what the settings offer are brought within it. Read and written so that Glance, running elevated,
-    /// never follows a link someone put in the user's folder (see `elevation::read_in_place`).
-    pub fn load(dir: &Path) -> Self {
-        let kept = crate::elevation::read_in_place(dir, FILE, MOST);
-        // (One there not read at all, as not one Glance wrote (too large, not text, a link): put aside as it is, as the
-        // next save writes over it.)
-        if kept.is_none() && saved(dir) {
-            let aside = crate::elevation::put_aside_in_place(dir, FILE, UNREAD);
-            crate::journal::note(match aside {
-                Ok(()) => format!("settings: the file not read (not one Glance writes); put aside as {UNREAD}"),
-                Err(error) => format!("settings: the file not read (not one Glance writes), nor put aside ({error})"),
-            });
-        }
-        // With none kept, this is where Glance begins here.
-        let begins = kept.is_none().then(|| std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() / 86400));
-        let mut settings = match kept {
-            None => Settings::default(),
+    /// Those kept in `dir`: a missing file means defaults, as does one that is not Glance's (too large, not text, a link),
+    /// put aside as it is (`UNREAD`). An error: they are there and cannot be read now (see `held_back`). A file that does
+    /// not read whole (written by a later version, or edited by hand) keeps every part of it that does read, the rest as
+    /// it would be without it (see `salvaged`); what was left out is noted, and the file as it was kept beside it
+    /// (`UNREAD`), as the next save writes over it. Numbers outside what the settings offer are brought within it. Read
+    /// and written so that Glance, running elevated, never follows a link someone put in the user's folder (see
+    /// `elevation::read_in_place`).
+    pub fn load(dir: &Path) -> std::io::Result<Self> {
+        let was = saved(dir);
+        let mut settings = match crate::elevation::kept_in_place(dir, FILE, MOST, UNREAD, |text| Some(text.to_string()))? {
+            None => {
+                let mut settings = Settings::begun();
+                if was {
+                    crate::journal::note(format!("settings: the file not read (not one Glance writes), put aside as {UNREAD}"));
+                    settings.keep_longest();
+                }
+                settings
+            }
             Some(text) => {
-                let (settings, left_out) = read(&text);
+                let (mut settings, left_out) = read(&text);
                 if !left_out.is_empty() {
                     crate::journal::note(format!("settings: read without {} (the file as it was kept as {UNREAD})", left_out.join(", ")));
                     if let Err(error) = crate::elevation::write_in_place(dir, UNREAD, text.as_bytes()) {
                         crate::journal::note(format!("settings: the file as it was not kept ({error})"));
                     }
                 }
+                if left_out.iter().any(|part| part.starts_with("all of it") || part == "station" || part == "station.keep_days") {
+                    settings.keep_longest();
+                }
                 settings
             }
         };
-        if begins.is_some() {
-            settings.began = begins;
-            // (Where Glance begins, each AI source there is to be found is found first now.)
-            settings.ai_found = Some(Vec::new());
-        }
         settings.interval_ms = settings.interval_ms.clamp(250, 10_000);
         settings.close_delay_ms = settings.close_delay_ms.min(10_000);
         settings.overlay.clear = settings.overlay.clear.clamp(0.0, 1.0);
@@ -1478,7 +1474,23 @@ impl Settings {
             settings.todo_day_at = Settings::default().todo_day_at;
         }
         settings.carry_over();
-        settings
+        Ok(settings)
+    }
+
+    /// Those Glance begins with here, today.
+    pub fn begun() -> Self {
+        Settings {
+            began: Some(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs() / 86400)),
+            // (Where Glance begins, each AI source there is to be found is found first now.)
+            ai_found: Some(Vec::new()),
+            ..Settings::default()
+        }
+    }
+
+    /// How long the user has the station keep things is lost: as long as it can be chosen to, that nothing goes for days
+    /// they did not choose.
+    fn keep_longest(&mut self) {
+        self.station.keep_days = STATION_DAYS[STATION_DAYS.len() - 1];
     }
 
     /// Settings from before, in today's terms; a shortcut that cannot be one
@@ -1554,6 +1566,63 @@ impl Settings {
         crate::elevation::ensure_folder(dir)?;
         crate::elevation::write_in_place(dir, FILE, text.as_bytes())
     }
+}
+
+/// The days the station keeps what is not pinned, as its settings offer them.
+pub const STATION_DAYS: [u32; 3] = [1, 7, 30];
+
+/// The settings Glance runs with while its own cannot be read, as they were before anything was changed: nothing is saved
+/// meanwhile, nor is anything let go of that the user's own may say is to stay.
+#[cfg(windows)]
+static HELD_BACK: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
+
+/// The settings kept cannot be read: Glance runs with `begun` till they are (see `read_at_last`).
+#[cfg(windows)]
+pub fn hold_back(begun: &Settings) {
+    *HELD_BACK.lock().unwrap() = Some(begun.clone());
+}
+
+/// Whether the settings kept could not be read yet.
+#[cfg(windows)]
+pub fn held_back() -> bool {
+    HELD_BACK.lock().unwrap().is_some()
+}
+
+/// The settings kept in `dir` read at last, where they can be now, with what was changed in `held` meanwhile: `held` from
+/// now on. An error: not yet.
+#[cfg(windows)]
+pub fn read_at_last(dir: &Path, held: &mut Settings) -> std::io::Result<()> {
+    let kept = Settings::load(dir)?;
+    if let Some(begun) = HELD_BACK.lock().unwrap().take() {
+        *held = merged(&kept, &begun, &added_to(&kept, &begun, held));
+    }
+    Ok(())
+}
+
+/// `mine` with each list changed in it since `begun` as `kept` has that list, what is new in `mine` after it: added to while
+/// the user's own was not known (a calendar account, a program kept at hand), and not to be taken for all of it.
+#[cfg(windows)]
+fn added_to(kept: &Settings, begun: &Settings, mine: &Settings) -> Settings {
+    use serde_json::Value;
+    let of = |settings: &Settings| serde_json::to_value(settings).expect("settings as JSON");
+    let (kept, begun, mut with) = (of(kept), of(begun), of(mine));
+    for (name, list) in with.as_object_mut().expect("an object") {
+        if let (Value::Array(list), Value::Array(kept), Value::Array(begun)) = (list, &kept[name.as_str()], &begun[name.as_str()]) {
+            if list != begun {
+                let new: Vec<Value> = list.drain(..).filter(|one| !begun.contains(one) && !kept.contains(one)).collect();
+                *list = kept.iter().cloned().chain(new).collect();
+            }
+        }
+    }
+    serde_json::from_value(with).expect("settings as they were written")
+}
+
+/// The station's settings as it goes by them: while the user's own cannot be read, nothing goes for its days, which may be
+/// more than those Glance begins with.
+#[cfg(windows)]
+pub fn station(settings: &Settings) -> StationSettings {
+    let keep_days = if held_back() { u32::MAX } else { settings.station.keep_days };
+    StationSettings { keep_days, ..settings.station }
 }
 
 /// The lanes of `found` (the AI sources found here now, by their lanes) not found before, as `kept` remembers them,
@@ -1796,25 +1865,58 @@ mod tests {
         let dir = crate::test_path("settings-load");
         crate::elevation::ensure_folder(&dir).unwrap();
         crate::elevation::write_in_place(&dir, FILE, br#"{ "interval_ms": 1, "close_delay_ms": 99999, "skin": "glass" }"#).unwrap();
-        let settings = Settings::load(&dir);
+        let settings = Settings::load(&dir).unwrap();
         assert_eq!((settings.interval_ms, settings.close_delay_ms, settings.skin.as_str()), (250, 10_000, "glass"));
         assert!(!dir.join(UNREAD).exists());
         let broken = br#"{ "skin": "glass", "interval_ms": "fast" }"#;
         crate::elevation::write_in_place(&dir, FILE, broken).unwrap();
-        let settings = Settings::load(&dir);
+        let settings = Settings::load(&dir).unwrap();
         assert_eq!(settings.skin, "glass");
         assert_eq!(std::fs::read(dir.join(UNREAD)).unwrap(), broken);
         // One not read at all (too large to be one Glance wrote): put aside, not written over by the next save.
         let large = format!(r#"{{ "skin": "glass", "x": "{}" }}"#, "x".repeat(MOST as usize));
         crate::elevation::write_in_place(&dir, FILE, large.as_bytes()).unwrap();
-        let settings = Settings::load(&dir);
+        let settings = Settings::load(&dir).unwrap();
         assert_eq!(settings.skin, Settings::default().skin);
+        assert_eq!(settings.station.keep_days, 30, "nothing goes sooner than the user may have said");
         assert!(std::fs::read(dir.join(UNREAD)).unwrap() == large.as_bytes(), "put aside as it was");
         assert!(!saved(&dir));
         // And Glance writes none such.
         let wide = Settings { skin: "x".repeat(MOST as usize), ..Settings::default() };
         assert_eq!(wide.save(&dir).unwrap_err().kind(), std::io::ErrorKind::FileTooLarge);
         assert!(!saved(&dir));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Settings another program holds as Glance starts are neither put aside nor written over: they are taken up once they
+    /// can be read, with what was changed meanwhile, and nothing on the station goes for its days till then.
+    #[test]
+    fn settings_that_cannot_be_read_are_taken_up_once_they_can() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = crate::test_path("settings-held");
+        let mut own = Settings::begun();
+        (own.skin, own.station.keep_days, own.close_delay_ms) = ("paper".into(), 60, 900);
+        own.storage_folders = vec!["D:\\Kept".into()];
+        own.save(&dir).unwrap();
+        // (As a program reads a file it copies: no other may write it or take it away.)
+        for sharing in [0, 1] {
+            let held = std::fs::File::options().read(true).share_mode(sharing).open(dir.join(FILE)).unwrap();
+            assert!(Settings::load(&dir).is_err());
+            drop(held);
+            assert!(saved(&dir) && !dir.join(UNREAD).exists());
+        }
+        let held = std::fs::File::options().read(true).share_mode(0).open(dir.join(FILE)).unwrap();
+        let mut now = Settings::begun();
+        hold_back(&now);
+        assert!(station(&now).keep_days > 60);
+        now.close_delay_ms = 700;
+        now.storage_folders.push("D:\\Added".into());
+        assert!(read_at_last(&dir, &mut now).is_err() && held_back());
+        drop(held);
+        read_at_last(&dir, &mut now).unwrap();
+        assert!(!held_back());
+        assert_eq!((now.skin.as_str(), now.close_delay_ms, station(&now).keep_days), ("paper", 700, 60));
+        assert_eq!(now.storage_folders, ["D:\\Kept", "D:\\Added"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

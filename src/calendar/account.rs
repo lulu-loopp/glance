@@ -7,7 +7,7 @@
 //! alone, in Glance's local folder: its refresh token protected for this Windows user (see `secret`), and its calendars
 //! as last read with the changes not sent yet. Disconnected, all of it goes, and Google is told to take its token back.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -199,6 +199,9 @@ struct Kept {
     colours: BTreeMap<String, u8>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     settled: Vec<MoveOver>,
+    /// Whose account it is (see `who_key`), to be known by should the settings lose it.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    who: String,
 }
 
 /// What is kept of the account `key`. An error where it is there and cannot be read now (see `crate::kept`).
@@ -225,10 +228,24 @@ fn keep_token(key: &str, refresh: &str) -> bool {
     std::fs::create_dir_all(&dir).and_then(|()| crate::elevation::write_in_place(&dir, &file(key, "token"), protected.as_bytes())).is_ok()
 }
 
-/// All that is kept of the account `key` let go of.
+/// The account `key` is disconnected: marked so beside its files, which are let go of once what is to be told of it is, now
+/// or as Glance next starts.
+fn mark_gone(key: &str) {
+    let dir = folder();
+    if let Err(error) = std::fs::create_dir_all(&dir).and_then(|()| crate::elevation::write_in_place(&dir, &file(key, "gone"), b"")) {
+        crate::journal::note(format!("calendar: an account disconnected is not marked so ({error})"));
+    }
+}
+
+/// All that is kept of the account `key` let go of, its mark last: where a file cannot be taken away now, it is as Glance next
+/// starts.
 fn forget(key: &str) {
-    for kind in ["json", "token"] {
-        let _ = std::fs::remove_file(folder().join(file(key, kind)));
+    let gone = |kind| match std::fs::remove_file(folder().join(file(key, kind))) {
+        Ok(()) => true,
+        Err(error) => error.kind() == std::io::ErrorKind::NotFound,
+    };
+    if gone("json") & gone("token") {
+        gone("gone");
     }
 }
 
@@ -311,6 +328,10 @@ impl Live {
         if self.unread {
             self.kept = kept_of(&self.account.key)?;
             self.unread = false;
+            if self.kept.who != self.account.who {
+                self.kept.who.clone_from(&self.account.who);
+                self.keep();
+            }
             if !self.kept.calendars.is_empty() {
                 self.standing = Standing::Ready;
             }
@@ -359,11 +380,12 @@ fn told() {
 pub fn start(told: impl Fn() + Send + Sync + 'static) {
     *TOLD.lock().unwrap() = Some(Arc::new(told));
     let settings = crate::app().settings.lock().unwrap().clone();
-    let unmade = others(&settings.calendar_accounts);
+    // (Which accounts are the user's is not known while the settings cannot be read: none is let go of.)
+    let unmade = if crate::settings::held_back() { Vec::new() } else { disconnected(&settings.calendar_accounts) };
     follow_settings(&settings);
-    unmade.into_iter().for_each(|(files, unmade)| {
+    unmade.into_iter().for_each(|(key, unmade)| {
         if told_all(unmade) {
-            files.iter().for_each(|file| drop(std::fs::remove_file(file)));
+            forget(&key);
         }
     });
     // What was not told before Glance ended last.
@@ -379,28 +401,42 @@ pub fn start(told: impl Fn() + Send + Sync + 'static) {
     }
 }
 
-/// What is kept of accounts none of `accounts` (one disconnected as Glance quit, before its files were let go of): each
-/// one's files, and the events moved to it and not made there, to be told of before those are let go of.
-fn others(accounts: &[CalendarAccount]) -> Vec<(Vec<PathBuf>, Vec<MoveOver>)> {
-    let mut found: BTreeMap<String, (Vec<PathBuf>, Vec<MoveOver>)> = BTreeMap::new();
-    let mut unread = BTreeSet::new();
-    for entry in std::fs::read_dir(folder()).into_iter().flatten().flatten() {
-        let name = entry.file_name().to_string_lossy().into_owned();
-        let Some(key) = name.strip_suffix(".json").or_else(|| name.strip_suffix(".token")) else { continue };
-        if !key.starts_with("acc-") || accounts.iter().any(|account| file(&account.key, "json") == format!("{key}.json")) {
-            continue;
-        }
-        let (files, unmade) = found.entry(key.to_string()).or_default();
-        if name.ends_with(".json") {
-            // (Its moves not to be told now, it is kept till they are.)
-            match crate::kept::read(&entry.path(), |bytes| Some(serde_json::from_slice::<Kept>(bytes).unwrap_or_default())) {
-                Ok(kept) => unmade.extend(unmade_in(&kept.unwrap_or_default())),
-                Err(_) => _ = unread.insert(key.to_string()),
+/// The accounts disconnected (marked so: see `mark_gone`) whose files are not let go of yet, as Glance quit first or could not
+/// read them, each with the events moved to it and not made there, to be told of before it is. The files of an account that
+/// is only not among `accounts` are nobody's to take away: the settings may have been lost or read in part, and are found again
+/// as it is signed in to again (see `left_of`).
+fn disconnected(accounts: &[CalendarAccount]) -> Vec<(String, Vec<MoveOver>)> {
+    let entries = std::fs::read_dir(folder()).into_iter().flatten().flatten();
+    let marked = entries.filter_map(|entry| Some(entry.file_name().to_str()?.strip_suffix(".gone")?.to_string()));
+    marked
+        .filter(|key| {
+            let connected = accounts.iter().any(|account| account.key == *key);
+            if connected {
+                // (Disconnected, and Glance ended before that was among its settings: it is connected still.)
+                let _ = std::fs::remove_file(folder().join(file(key, "gone")));
             }
-        }
-        files.push(entry.path());
+            !connected
+        })
+        // (Its moves not to be told now, it is kept till they are.)
+        .filter_map(|key| Some((unmade_in(&kept_of(&key).ok()?), key)))
+        .map(|(unmade, key)| (key, unmade))
+        .collect()
+}
+
+/// The account `who` is of (see `who_key`) that is kept here and not among `accounts`, nor disconnected: its key.
+fn left_of(who: &str, accounts: &[CalendarAccount]) -> Option<String> {
+    // (Which are the user's is not known while the settings cannot be read.)
+    if crate::settings::held_back() {
+        return None;
     }
-    found.into_iter().filter(|(key, _)| !unread.contains(key)).map(|(_, one)| one).collect()
+    std::fs::read_dir(folder()).into_iter().flatten().flatten().find_map(|entry| {
+        let key = entry.file_name().to_str()?.strip_suffix(".json").filter(|key| key.starts_with("acc-"))?.to_string();
+        if accounts.iter().any(|account| account.key == key) || folder().join(file(&key, "gone")).exists() {
+            return None;
+        }
+        let kept: Kept = serde_json::from_slice(&std::fs::read(entry.path()).ok()?).ok()?;
+        (kept.who == who).then_some(key)
+    })
 }
 
 /// Each of `unmade` told of (see `tell`): whether all were, so that what was kept of them may be let go of.
@@ -510,7 +546,7 @@ pub fn follow_settings(settings: &crate::settings::Settings) {
     let mut accounts = ACCOUNTS.lock().unwrap();
     let mut gone = false;
     let mut unmade: Vec<(String, Vec<MoveOver>)> = Vec::new();
-    // (What is kept of one not read, its files are left, for the next start to tell: see `others`.)
+    // (What is kept of one not read, its files are left, for the next start to tell: see `disconnected`.)
     accounts.retain(|account| {
         let mut live = account.live.lock().unwrap();
         let stays = settings.calendar_accounts.iter().any(|a| a.key == live.account.key);
@@ -518,6 +554,7 @@ pub fn follow_settings(settings: &crate::settings::Settings) {
             // Disconnected: its calendars no longer shown and all kept of it let go of at once, Google told to take
             // its token back by its thread (which ends then).
             live.gone = true;
+            mark_gone(&live.account.key);
             for calendar in &live.kept.calendars {
                 store::unpublish(&calendar_key(&live.account.key, &calendar.id));
             }
@@ -550,7 +587,7 @@ pub fn follow_settings(settings: &crate::settings::Settings) {
     }
     drop(accounts);
     // (Moved to an account disconnected before they were made there: they stay where they were. What was kept of the
-    // account is let go of once they do, else the next start tells them again: see `others`.)
+    // account is let go of once they do, else the next start tells them again: see `disconnected`.)
     for (key, unmade) in unmade {
         if told_all(unmade) {
             forget(&key);
@@ -1451,7 +1488,8 @@ pub fn connect(provider: Provider, tokens: Tokens, accounts: &[CalendarAccount])
         }
         return Ok(Connected::Again(known.key.clone()));
     }
-    let key = format!("acc-{}", super::remote::new_id(8));
+    // (One of this address kept here that the settings lost goes on as it was, with its changes not sent yet.)
+    let key = left_of(&who_key, accounts).unwrap_or_else(|| format!("acc-{}", super::remote::new_id(8)));
     if !keep_token(&key, refresh) {
         return Err(Why::Unkept);
     }
@@ -2035,26 +2073,70 @@ mod tests {
         assert_eq!(backoff(1, Some(300)), Duration::from_secs(300));
     }
 
-    /// What is kept of accounts the settings no longer have (one disconnected as Glance quit) is let go of as Glance
-    /// starts, and nothing else of the folder.
+    /// What is kept of an account disconnected as Glance quit is let go of as Glance starts, and nothing else of the folder: not
+    /// one the settings no longer have, nor one disconnected that they have still.
     #[test]
     fn what_is_kept_of_accounts_gone_is_let_go_of() {
         let _one = crate::pretending();
         let dir = folder();
         std::fs::create_dir_all(&dir).unwrap();
-        for name in ["acc-keep.json", "acc-keep.token", "acc-gone.json", "acc-gone.token", "timetable.ics"] {
-            std::fs::write(dir.join(name), b"x").unwrap();
+        for name in ["acc-keep.json", "acc-keep.token", "acc-lost.json", "acc-lost.token", "acc-gone.json", "acc-gone.token", "timetable.ics"] {
+            std::fs::write(dir.join(name), b"{}").unwrap();
         }
-        for (files, unmade) in others(&[CalendarAccount { key: "acc-keep".into(), provider: Provider::Google, email: String::new(), who: String::new(), open: None }]) {
+        mark_gone("acc-keep");
+        mark_gone("acc-gone");
+        for (key, unmade) in disconnected(&[CalendarAccount { key: "acc-keep".into(), provider: Provider::Google, email: String::new(), who: String::new(), open: None }]) {
             assert!(told_all(unmade));
-            files.iter().for_each(|file| std::fs::remove_file(file).unwrap());
+            forget(&key);
         }
         let left = |name: &str| dir.join(name).exists();
-        assert!(left("acc-keep.json") && left("acc-keep.token") && left("timetable.ics"));
-        assert!(!left("acc-gone.json") && !left("acc-gone.token"));
-        for name in ["acc-keep.json", "acc-keep.token", "timetable.ics"] {
+        assert!(left("acc-keep.json") && left("acc-keep.token") && !left("acc-keep.gone") && left("timetable.ics"));
+        assert!(left("acc-lost.json") && left("acc-lost.token"));
+        assert!(!left("acc-gone.json") && !left("acc-gone.token") && !left("acc-gone.gone"));
+        for name in ["acc-keep.json", "acc-keep.token", "acc-lost.json", "acc-lost.token", "timetable.ics"] {
             let _ = std::fs::remove_file(dir.join(name));
         }
+    }
+
+    /// The settings broken, Glance begins anew without the accounts, and again without them the next time: each one's files stay
+    /// whole, and signed in to again it goes on with its changes not sent yet.
+    #[test]
+    fn an_account_the_settings_lost_is_whole_as_it_is_signed_in_to_again() {
+        let _one = crate::pretending();
+        let who = oauth::Who { id: "google:lost-1077".into(), email: "someone@example.com".into() };
+        let signed_in = || Tokens { access: "made-up".into(), expires: Instant::now(), refresh: Some("made-up-refresh".into()), who: Some(who.clone()) };
+        let Ok(Connected::New(account)) = connect(Provider::Google, signed_in(), &[]) else { panic!("signed in to") };
+        let key = account.key.clone();
+        let mut live = Live::begun(account);
+        let sent_later = Op { calendar: "home".into(), uid: "made-up".into(), before: None, after: Some("made up".into()), at: 7, series_time: false, to: None, ties: Vec::new(), waits: None };
+        live.kept.outbox.push(sent_later.clone());
+        live.keep();
+        let files = || ["json", "token"].map(|kind| std::fs::read(folder().join(file(&key, kind))).unwrap());
+        let whole = files();
+
+        let dir = crate::test_path("settings-broken-accounts");
+        crate::elevation::ensure_folder(&dir).unwrap();
+        crate::elevation::write_in_place(&dir, "settings.json", b"{ broken").unwrap();
+        for _ in 0..2 {
+            let settings = crate::settings::Settings::load(&dir).unwrap();
+            assert!(settings.calendar_accounts.is_empty());
+            for (key, unmade) in disconnected(&settings.calendar_accounts) {
+                assert!(told_all(unmade));
+                forget(&key);
+            }
+            settings.save(&dir).unwrap();
+        }
+        assert!(files() == whole);
+
+        let Ok(Connected::New(again)) = connect(Provider::Google, signed_in(), &[]) else { panic!("signed in to again") };
+        assert_eq!(again.key, key);
+        assert_eq!(Live::begun(again).kept.outbox, [sent_later]);
+        // Disconnected, it is gone for good: signed in to after, it is another.
+        mark_gone(&key);
+        let Ok(Connected::New(another)) = connect(Provider::Google, signed_in(), &[]) else { panic!("signed in to anew") };
+        assert_ne!(another.key, key);
+        [key, another.key].iter().for_each(|key| forget(key));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// A calendar's key is its account's and its id's, the id itself nowhere in it. Whose an account is is kept one
@@ -2097,13 +2179,14 @@ mod tests {
         let held = std::fs::File::options().read(true).share_mode(0).open(&path).unwrap();
         let mut live = Live::begun(account);
         assert!(live.unread);
-        assert!(others(&[]).iter().all(|(files, _)| !files.contains(&path)));
+        mark_gone(&key);
+        assert!(disconnected(&[]).iter().all(|(of, _)| *of != key));
         drop(held);
         live.keep();
         assert_eq!(kept_of(&key).unwrap().colours, waits.colours);
         live.read().unwrap();
         assert_eq!(live.kept.colours, waits.colours);
-        assert!(others(&[]).iter().any(|(files, _)| files.contains(&path)));
+        assert!(disconnected(&[]).iter().any(|(of, _)| *of == key));
         forget(&key);
     }
 

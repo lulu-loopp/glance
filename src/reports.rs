@@ -234,9 +234,10 @@ fn notice(lang: Lang, id: &str, newest: &Message) -> (String, String) {
     }
 }
 
-/// The reports, as read from `dir`: none where there are none, or what is there does not read.
-fn load(dir: &Path) -> Kept {
-    crate::elevation::read_in_place(dir, FILE, MOST).and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default()
+/// The reports, as read from `dir`: none where there are none, or what is there is not to be understood (put aside). An error:
+/// they are there and cannot be read now.
+fn load(dir: &Path) -> std::io::Result<Kept> {
+    Ok(crate::elevation::kept_in_place(dir, FILE, MOST, "reports.unread.json", |text| serde_json::from_str(text).ok())?.unwrap_or_default())
 }
 
 /// The reports written to `dir`, whole or not at all.
@@ -246,7 +247,28 @@ fn save(kept: &Kept, dir: &Path) -> std::io::Result<()> {
 }
 
 /// The reports as held while Glance runs (read the first time they are wanted).
-static KEPT: Mutex<Option<Kept>> = Mutex::new(None);
+static KEPT: Mutex<Held> = Mutex::new(Held { kept: Kept { reports: Vec::new() }, unread: true });
+
+/// The reports, and whether those kept are not read yet: those sent since are held alone then, and not written.
+struct Held {
+    kept: Kept,
+    unread: bool,
+}
+
+impl Held {
+    /// Those kept in `dir` read, where they are not and can be now, those sent since after them: whether there were any.
+    fn read(&mut self, dir: &Path) -> bool {
+        if !self.unread {
+            return false;
+        }
+        let Ok(kept) = load(dir) else { return false };
+        let since = std::mem::replace(&mut self.kept, kept).reports;
+        self.unread = false;
+        let owed = !since.is_empty();
+        self.kept.reports.extend(since);
+        owed
+    }
+}
 /// The latest of them still to be written, and whether they are being written (see `save_later`).
 static UNSAVED: Mutex<(Option<Kept>, bool)> = Mutex::new((None, false));
 
@@ -258,10 +280,10 @@ fn with<R>(changes: bool, act: impl FnOnce(&mut Kept) -> R) -> R {
 /// `act` done with the reports held, written after if it says they changed.
 fn with_changing<R>(act: impl FnOnce(&mut Kept) -> (R, bool)) -> R {
     let mut held = KEPT.lock().unwrap();
-    let kept = held.get_or_insert_with(|| load(&crate::settings::config_dir()));
-    let (result, changed) = act(kept);
-    if changed {
-        save_later(kept.clone());
+    let owed = held.read(&crate::settings::config_dir());
+    let (result, changed) = act(&mut held.kept);
+    if (changed || owed) && !held.unread {
+        save_later(held.kept.clone());
     }
     result
 }
@@ -555,7 +577,7 @@ pub fn pretend(now: u64, pictures: &[Vec<u8>]) {
         report("7MPA2D", now - 300 * HOUR, "风扇转速与其他软件不一致", vec![message(3, now - 250 * HOUR, Kind::Reply, "已找到原因，下个版本修复。", ""), message(5, now - 100 * HOUR, Kind::Fixed, "", "0.4.0")], 5),
         report("ZX3W8N", now - 5 * HOUR, "", Vec::new(), 0),
     ];
-    *KEPT.lock().unwrap() = Some(Kept { reports });
+    *KEPT.lock().unwrap() = Held { kept: Kept { reports }, unread: false };
 }
 
 #[cfg(test)]
@@ -805,8 +827,18 @@ mod tests {
         let mut kept = Kept { reports: vec![report("KQRH9F", 3)] };
         heard(&mut kept, &news(&[("KQRH9F", 2, "reply", "好的")]));
         save(&kept, &dir).unwrap();
-        assert_eq!(load(&dir), kept);
+        assert_eq!(load(&dir).unwrap(), kept);
+        // Held by another program, they are not taken for none: one sent meanwhile comes after them once they are read.
+        use std::os::windows::fs::OpenOptionsExt;
+        let holds = std::fs::File::options().read(true).share_mode(0).open(dir.join(FILE)).unwrap();
+        let mut held = Held { kept: Kept::default(), unread: true };
+        assert!(!held.read(&dir) && held.unread);
+        held.kept.reports.push(report("ZX3W8N", 4));
+        drop(holds);
+        assert!(held.read(&dir) && !held.unread);
+        kept.reports.push(report("ZX3W8N", 4));
+        assert_eq!(held.kept, kept);
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!(load(&dir), Kept::default());
+        assert_eq!(load(&dir).unwrap(), Kept::default());
     }
 }

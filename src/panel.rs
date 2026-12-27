@@ -363,6 +363,14 @@ impl Controller {
         *info = Arc::new(info.with_drives_of(listed));
     }
 
+    /// Each GPU by the number `settings` have for it, those taken up after Glance started (see `take_settings_up`).
+    pub fn number_gpus(&self, settings: &mut Settings) {
+        let mut info = self.info.write().unwrap();
+        let mut numbered = (**info).clone();
+        crate::settings::slot_gpus(&mut numbered.gpus, &mut settings.gpu_slots);
+        *info = Arc::new(numbered);
+    }
+
     pub fn apply(&self, settings: &Settings) {
         crate::media::choose_music(settings.music_source.as_ref().map(|source| source.id.clone()));
         crate::ui::view::ai::follow(&settings.ai_folded);

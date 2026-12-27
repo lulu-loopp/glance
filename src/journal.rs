@@ -30,6 +30,8 @@ struct Log {
     lines: VecDeque<String>,
     /// The last line written, when, and how often it came again since.
     last: Option<(String, Instant, u32)>,
+    /// What is kept is not read yet: `lines` are those that came since.
+    unread: bool,
 }
 
 /// The log so far, read from the file at first use.
@@ -99,7 +101,8 @@ fn leave_in(dir: &Path, lines: &[String]) {
     if lines.is_empty() {
         return;
     }
-    let before = crate::elevation::read_in_place(dir, LEFT, FILE_MOST).unwrap_or_default();
+    // (What was left before is not to be read now: it stays, and these lines go.)
+    let Ok(before) = text_in(dir, LEFT) else { return };
     let mut left: VecDeque<String> = before.lines().map(str::to_string).collect();
     lines.iter().for_each(|line| push(&mut left, line.clone()));
     let text: String = left.iter().map(|line| format!("{line}\n")).collect();
@@ -112,7 +115,7 @@ pub fn take_left() -> Vec<String> {
 }
 
 fn take_left_in(dir: &Path) -> Vec<String> {
-    let left = crate::elevation::read_in_place(dir, LEFT, FILE_MOST).unwrap_or_default();
+    let Ok(left) = text_in(dir, LEFT) else { return Vec::new() };
     let _ = std::fs::remove_file(dir.join(LEFT));
     left.lines().map(str::to_string).collect()
 }
@@ -127,9 +130,28 @@ fn note_in(dir: &std::path::Path, what: impl Display) {
     NOTING.with(|noting| noting.set(false));
 }
 
+/// The lines kept in `dir` as `name`: none where there are none. An error: they are there and cannot be read now.
+fn text_in(dir: &Path, name: &str) -> std::io::Result<String> {
+    Ok(crate::elevation::kept_in_place(dir, name, FILE_MOST, &format!("{name}.unread"), |text| Some(text.to_string()))?.unwrap_or_default())
+}
+
 impl Log {
+    /// What is kept in `dir` read, where it is not yet and can be now, before what came since.
+    fn read(&mut self, dir: &Path) {
+        if self.unread {
+            let Ok(text) = text_in(dir, FILE) else { return };
+            let since = std::mem::take(&mut self.lines);
+            self.lines = text.lines().map(|line| line.chars().take(LINE_MOST + 21).collect()).chain(since).collect();
+            while self.lines.len() > KEPT {
+                self.lines.pop_front();
+            }
+            self.unread = false;
+        }
+    }
+
     /// Adds `what` and keeps the log in `dir` (a line that came just before is counted, not written).
     fn add(&mut self, dir: &std::path::Path, what: impl Display) {
+        self.read(dir);
         let what = private(&what.to_string());
         let now = Instant::now();
         let again = self.last.as_mut().filter(|(last, at, _)| *last == what && now.duration_since(*at) < REPEATS_WITHIN);
@@ -142,6 +164,10 @@ impl Log {
         }
         push(&mut self.lines, what.clone());
         self.last = Some((what, now, 0));
+        // (Not over what could not be read yet: written with it once it is.)
+        if self.unread {
+            return;
+        }
         let text: String = self.lines.iter().map(|line| format!("{line}\n")).collect();
         match APART.load(std::sync::atomic::Ordering::Relaxed) {
             true => write_later(dir.to_path_buf(), text),
@@ -276,12 +302,9 @@ pub fn recent(count: usize) -> Vec<String> {
 }
 
 fn read(dir: &std::path::Path) -> Log {
-    let text = crate::elevation::read_in_place(dir, FILE, FILE_MOST).unwrap_or_default();
-    let mut lines: VecDeque<String> = text.lines().map(|line| line.chars().take(LINE_MOST + 21).collect()).collect();
-    while lines.len() > KEPT {
-        lines.pop_front();
-    }
-    Log { lines, last: None }
+    let mut log = Log { lines: VecDeque::new(), last: None, unread: true };
+    log.read(dir);
+    log
 }
 
 /// Notes a crash before the process ends (release builds abort on panic):
@@ -327,6 +350,32 @@ mod tests {
         assert!(lines[KEPT - 3].ends_with("  again"));
         assert!(lines[KEPT - 2].ends_with("  (the line before came 2 more times)"));
         assert!(lines[KEPT - 1].ends_with(r"could not read C:\Users\<user>\AppData\x and D:\Users\<user>/y"), "{}", lines[KEPT - 1]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A log, and lines left, that another program holds are not written over: what comes is written after them once they can be
+    /// read.
+    #[test]
+    fn a_log_held_is_not_written_over() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = crate::test_path("journal-held-test");
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in [FILE, LEFT] {
+            std::fs::write(dir.join(name), "before\n").unwrap();
+        }
+        let held = [FILE, LEFT].map(|name| std::fs::File::options().read(true).share_mode(0).open(dir.join(name)).unwrap());
+        let mut log = read(&dir);
+        log.add(&dir, "meanwhile");
+        assert!(take_left_in(&dir).is_empty());
+        leave_in(&dir, &["lost".into()]);
+        written();
+        drop(held);
+        log.add(&dir, "after");
+        written();
+        let text = std::fs::read_to_string(dir.join(FILE)).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        assert!(lines.len() == 3 && lines[0] == "before" && lines[1].ends_with("  meanwhile") && lines[2].ends_with("  after"), "{lines:?}");
+        assert_eq!(take_left_in(&dir), ["before"]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

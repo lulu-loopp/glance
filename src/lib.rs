@@ -248,7 +248,7 @@ pub(crate) fn running() -> Option<&'static App> {
 pub(crate) fn pictured(info: StaticInfo, history: Vec<reading::Sample>) {
     let app = APP.get_or_init(|| {
         let config = settings::config_dir();
-        let settings = Settings::load(&config);
+        let settings = Settings::load(&config).expect("the tests' own settings");
         App { controller: Arc::new(Controller::new(info, &settings)), settings: Mutex::new(settings), config }
     });
     for sample in history {
@@ -284,7 +284,10 @@ impl App {
             change(&mut held);
             // Written to the disk on another thread: whoever changed them goes on (the settings window, every
             // window's thread), and the lock is not held while the disk is.
-            save_later(held.clone(), self.config.clone());
+            // (Not over the user's own while those cannot be read.)
+            if !settings::held_back() {
+                save_later(held.clone(), self.config.clone());
+            }
             // Still under the lock: two changes at once reach the panel in
             // the order they were made, the later last.
             self.controller.apply(&held);
@@ -328,6 +331,10 @@ impl App {
     /// `prefs::connects_limits`). A source is found by its records on this PC (see `ai::recorded_here`), a provider by
     /// its key too (given in Glance, or in a variable: read as Glance starts). Whether the settings changed.
     pub fn follow_ai_found(&self) -> bool {
+        // (Which were found before is not known while the settings cannot be read.)
+        if settings::held_back() {
+            return false;
+        }
         let recorded = ai::recorded_here();
         // (A provider found by its keys, or by its tool's sign-in here: one read by a sign-in alone has no keys to find.)
         let keyed = |lane: &str| {
@@ -708,7 +715,8 @@ pub fn run() {
     journal::write_apart();
     let config = settings::config_dir();
     update::note_settings_found(settings::saved(&config));
-    let mut settings = Settings::load(&config);
+    // (Not to be read now, they are tried again below.)
+    let kept = Settings::load(&config);
 
     // Started elevated (an earlier version's task, a build run by hand), Glance reads the sensors itself, and does
     // what the sensors' process does as it starts (see elevation.rs): its task kept, the driver in place.
@@ -728,9 +736,20 @@ pub fn run() {
     if elevation::is_elevated() {
         openrgb::watch();
     }
+    // (Another program holds a file for a moment: by now it has let go of it. Else Glance starts all the same, with those it
+    // begins with, and takes the user's own up once they can be read.)
+    let (mut settings, unread) = match kept.or_else(|_| Settings::load(&config)) {
+        Ok(settings) => (settings, None),
+        Err(error) => (Settings::begun(), Some(error)),
+    };
     // Each GPU by the number it was given.
     let new_gpus = settings::slot_gpus(&mut info.gpus, &mut settings.gpu_slots);
     let gpu_slots = settings.gpu_slots.clone();
+    if let Some(error) = unread {
+        journal::note(format!("settings: they cannot be read now, tried again till they can ({error})"));
+        settings::hold_back(&settings);
+        thread::Builder::new().name("glance: settings read".into()).spawn(take_settings_up).expect("a thread started");
+    }
     let controller = Arc::new(Controller::new(info, &settings));
     let _ = APP.set(App { controller: controller.clone(), settings: Mutex::new(settings), config });
     if new_gpus {
@@ -941,6 +960,37 @@ fn start_sensors_instead() {
 static UNSAVED: Mutex<(Option<(settings::Settings, PathBuf)>, bool)> = Mutex::new((None, false));
 #[cfg(windows)]
 static SAVED: std::sync::Condvar = std::sync::Condvar::new();
+
+/// How long the settings are tried to be read before the user is told that they cannot be.
+#[cfg(windows)]
+const SETTINGS_TOLD_AFTER: Duration = Duration::from_secs(10);
+
+/// The settings kept, which could not be read as Glance started, tried again each second and taken up once they can be.
+#[cfg(windows)]
+fn take_settings_up() {
+    let started = Instant::now();
+    let mut told = false;
+    loop {
+        thread::sleep(Duration::from_secs(1));
+        // (It is set just after this thread is started.)
+        let Some(app) = running() else { continue };
+        let read = settings::read_at_last(&app.config, &mut app.settings.lock().unwrap());
+        let Err(error) = read else { break };
+        if !told && started.elapsed() > SETTINGS_TOLD_AFTER {
+            told = true;
+            journal::note(format!("settings: they cannot be read still ({error})"));
+            let lang = update::language();
+            tray::notify(
+                lang.pick("无法读取设置", "Couldn't read your settings"),
+                lang.pick("设置文件被其他程序占用或无法访问。Glance 暂用默认设置，期间的更改在文件可以读取后保存。", "The settings file is in use or can't be accessed. Glance is using the default settings for now, and saves your changes once the file can be read."),
+            );
+        }
+    }
+    journal::note("settings: read at last");
+    let app = app();
+    app.change(|settings| app.controller.number_gpus(settings));
+    let _ = app.follow_ai_found();
+}
 
 /// Writes `settings` to `dir` on the thread that writes them, after those before.
 #[cfg(windows)]

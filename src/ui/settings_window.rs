@@ -1340,9 +1340,6 @@ fn turn_drive(hidden: &mut Vec<crate::settings::HiddenDrive>, drives: &[crate::s
 /// When the overlay shows, as its choices offer it.
 const OVERLAY_SHOWN: [OverlayShown; 3] = [OverlayShown::Off, OverlayShown::InGame, OverlayShown::Always];
 
-/// The days the station keeps what is not pinned, as its settings offer them.
-const STATION_DAYS: [u32; 3] = [1, 7, 30];
-
 /// The settings, a group to a page: what each screen edge opens and how; how every component looks; each component's
 /// own (the monitor's on tabs of their own, the workbench's, what plays); the phone; and Glance's as a whole.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -6242,7 +6239,7 @@ impl Ui {
             Field::StationKeep => (
                 pick(lang, "未固定项目保留", "Keep unpinned items"),
                 vec![s("1 天", "1 day"), s("7 天", "7 days"), s("30 天", "30 days")],
-                at(&STATION_DAYS.map(u64::from), u64::from(settings.station.keep_days)),
+                at(&crate::settings::STATION_DAYS.map(u64::from), u64::from(settings.station.keep_days)),
             ),
             Field::StationCopy => (pick(lang, "拖入的文件", "Dropped files"), vec![s("仅记位置", "Link only"), s("保留副本", "Keep a copy")], Some(usize::from(settings.station.always_copy))),
             Field::StationAfterDrag => (pick(lang, "拖出以后", "After dragging out"), vec![s("保留", "Kept"), s("移除", "Removed")], Some(usize::from(settings.station.remove_after_drag))),
@@ -6329,7 +6326,7 @@ impl Ui {
             Field::TempAlert => prefs.hot_temp = [75.0, 85.0, 95.0][index],
             Field::StationHidden if index == 1 => settings.recent_hidden.clear(),
             Field::StationHidden => {}
-            Field::StationKeep => settings.station.keep_days = STATION_DAYS[index],
+            Field::StationKeep => settings.station.keep_days = crate::settings::STATION_DAYS[index],
             Field::StationCopy => settings.station.always_copy = index == 1,
             Field::StationAfterDrag => settings.station.remove_after_drag = index == 1,
             Field::RecentScope => settings.recent_only = index == 1,

@@ -528,7 +528,8 @@ pub fn start() {
             crate::journal::note(format!("reminders: not named to Windows for notifications ({error})"));
         }
         let folder = crate::settings::local_dir();
-        let mut kept: Kept = std::fs::read(folder.join(KEPT)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default();
+        // (Not to be read now, it is waited for: begun without it, what was put off would be lost, and what was told, told again.)
+        let mut kept = crate::kept::waited(|| kept_in(&folder), |error| crate::journal::note(format!("reminders: what was kept cannot be read now ({error})")));
         let mut saved = (kept.clone(), std::time::Instant::now());
         // (The events to be told of, made again as the calendars or the day change.)
         let mut events: Option<((u64, Day), Events)> = None;
@@ -601,11 +602,7 @@ pub fn start() {
             let told_changed = kept.told != was.told || kept.later != was.later || kept.missed != was.missed;
             let events_changed = kept.event_told != was.event_told || kept.event_later != was.event_later || kept.missed_events != was.missed_events;
             if kept != *was && (told_changed || events_changed || at.elapsed() >= std::time::Duration::from_secs(600)) {
-                let written = serde_json::to_vec(&kept).map_err(std::io::Error::other).and_then(|bytes| {
-                    std::fs::create_dir_all(&folder)?;
-                    std::fs::write(folder.join(KEPT), bytes)
-                });
-                match written {
+                match keep(&folder, &kept) {
                     Ok(()) => (saved, unwritten) = ((kept.clone(), std::time::Instant::now()), false),
                     Err(error) if !unwritten => {
                         crate::journal::note(format!("reminders: not kept ({error})"));
@@ -616,6 +613,19 @@ pub fn start() {
             }
         }
     });
+}
+
+/// What was kept in `folder`. An error: it is there and cannot be read now.
+#[cfg(windows)]
+fn kept_in(folder: &std::path::Path) -> std::io::Result<Kept> {
+    Ok(crate::kept::json(&folder.join(KEPT))?.unwrap_or_default())
+}
+
+/// `kept` written in `folder`, whole or not at all.
+#[cfg(windows)]
+fn keep(folder: &std::path::Path, kept: &Kept) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    crate::elevation::write_in_place(folder, KEPT, &serde_json::to_vec(kept)?)
 }
 
 /// What was pressed on a notification done: its to-do ticked, or told of again later, the to-dos opened. Its event told
@@ -650,6 +660,25 @@ fn act(asked: &crate::toast::Asked, kept: &mut Kept, now: Local, rules: Rules) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What was put off, held by another program as Glance starts, is not taken for none: it is waited for.
+    #[cfg(windows)]
+    #[test]
+    fn what_was_put_off_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = crate::test_path("remind-held");
+        let mut kept = Kept::default();
+        kept.told.insert("made-up".into());
+        keep(&folder, &kept).unwrap();
+        let held = std::fs::File::options().read(true).share_mode(0).open(folder.join(KEPT)).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            drop(held);
+        });
+        assert_eq!(crate::kept::waited(|| kept_in(&folder), |_| ()), kept);
+        release.join().unwrap();
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     const RULES: Rules = Rules { lead: 10, day_at: (9, 0), event_lead: Some(5), event_all_day: false };
 
