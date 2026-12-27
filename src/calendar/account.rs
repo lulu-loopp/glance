@@ -584,7 +584,8 @@ pub(super) fn ends(until: Instant) {
     for account in accounts {
         loop {
             let mut live = account.live.lock().unwrap();
-            if !live.unkept || live.gone || live.keep() {
+            // (With nothing changed waiting to be sent, what is not kept of it is read again of its provider: not waited for.)
+            if !live.unkept || live.gone || live.keep() || live.kept.outbox.is_empty() {
                 break;
             }
             let left = until.saturating_duration_since(Instant::now());
@@ -594,10 +595,17 @@ pub(super) fn ends(until: Instant) {
                 continue;
             }
             let mut unsent = crate::calendar::local::empty();
-            unsent.components.extend(live.kept.outbox.iter().filter_map(Op::after));
+            // (Each as it was changed last.)
+            for op in live.kept.outbox.iter().filter(|op| op.to.is_none()) {
+                match op.after() {
+                    Some(event) => crate::calendar::local::put(&mut unsent, event),
+                    None if op.of_the_whole() => crate::calendar::local::remove(&mut unsent, &op.uid),
+                    None => {}
+                }
+            }
             let name = file(&live.account.key, "ics");
             drop(live);
-            if unsent.components.is_empty() {
+            if !unsent.components.iter().any(|one| one.name == "VEVENT") {
                 break;
             }
             let (path, put) = crate::notes::store::put_aside(&crate::notes::aside(), &name, &ics::written(std::slice::from_ref(&unsent)));
@@ -892,6 +900,8 @@ fn make(key: &str, making: Making, edit: impl FnOnce(&mut Component)) -> Option<
     let Some(calendar) = live.kept.calendars.iter().find(|c| calendar_key(&live.account.key, &c.id) == key).filter(|c| c.writable).map(|c| c.id.clone()) else { return None };
     let before = live.shown.get(key).cloned()?;
     let was = matches!(making, Making::In(_) | Making::Back).then(|| (live.kept.clone(), live.unkept));
+    // (Moved within one account, what is let go of there is so as what is made is kept, by one writing.)
+    let leaving = if matches!(making, Making::In(_)) { std::mem::take(&mut live.leaving) } else { Vec::new() };
     let mut after = before.clone();
     edit(&mut after);
     let provider = live.account.provider;
@@ -948,6 +958,7 @@ fn make(key: &str, making: Making, edit: impl FnOnce(&mut Component)) -> Option<
     if let Some(was) = was.as_ref().filter(|_| !kept) {
         live.kept = was.0.clone();
         live.unkept = was.1;
+        live.leaving = leaving;
         return Some(false);
     }
     publish(&mut live);
@@ -1488,12 +1499,14 @@ fn run(account: Arc<Account>) {
     let mut tries = 0;
     // (The round before made again for its token refused.)
     let mut anew = false;
+    // (How long what could not be kept is left before it is tried again: longer each time, for it may never be.)
+    let mut kept_again = READ_AGAIN;
     loop {
         {
             let mut live = account.live.lock().unwrap();
             // (What could not be kept, or told of where it was moved from, tried again: signed in or not.)
             if live.unkept {
-                live.keep();
+                kept_again = if live.keep() { READ_AGAIN } else { (kept_again * 2).min(RETRY) };
             }
             if !live.kept.settled.is_empty() && !live.gone {
                 drop(live);
@@ -1502,10 +1515,13 @@ fn run(account: Arc<Account>) {
             }
             let now = Instant::now();
             let held = hold.filter(|until| now < *until);
-            let most = if live.unkept || !live.kept.settled.is_empty() { READ_AGAIN } else { Duration::MAX };
+            let most = if live.unkept || !live.kept.settled.is_empty() { kept_again } else { Duration::MAX };
+            // (One that could not be kept since is tried again in a moment, whatever is waited for.)
+            let was_kept = !live.unkept;
+            let calm = |live: &Live| !live.gone && !(was_kept && live.unkept);
             let (mut live, _) = match held {
-                Some(until) => account.wake.wait_timeout_while(live, (until - now).min(most), |live| !live.gone).unwrap(),
-                None => account.wake.wait_timeout_while(live, next.saturating_duration_since(now).min(most), |live| !live.gone && !live.nudged).unwrap(),
+                Some(until) => account.wake.wait_timeout_while(live, (until - now).min(most), |live| calm(live)).unwrap(),
+                None => account.wake.wait_timeout_while(live, next.saturating_duration_since(now).min(most), |live| calm(live) && !live.nudged).unwrap(),
             };
             if live.gone {
                 // (Its calendars and files went as it was disconnected: see `follow_settings`.)

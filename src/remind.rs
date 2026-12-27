@@ -312,6 +312,7 @@ pub fn look(todos: Todos, events: Option<&Events>, kept: &mut Kept, now: Local, 
         // (Never read, there are none: the first are told of as those written while Glance watches.)
         Todos::Away => kept.todos_read,
     };
+    let is_off = matches!(todos, Todos::Off);
     let (items, was) = match todos {
         Todos::Known(items) => (Some(items), false),
         Todos::Was(items) => (Some(items), true),
@@ -326,6 +327,8 @@ pub fn look(todos: Todos, events: Option<&Events>, kept: &mut Kept, now: Local, 
         found(things.collect(), &mut kept.told, &mut kept.later, |_| false, |key| looked_at.get(key).copied().unwrap_or(if was { last } else { todos_last }), now)
     });
     kept.looked = match &todos {
+        // (Not to be told of, they are not missed.)
+        None if is_off => BTreeMap::new(),
         Some(todos) if was => looked_at.into_iter().chain(todos.live.keys().map(|key| (key.clone(), now))).collect(),
         Some(_) => BTreeMap::new(),
         None => looked_at,
@@ -1192,6 +1195,13 @@ mod tests {
         names.sort_unstable();
         assert_eq!(names, ["Call", "Review"]);
         assert!(look(Todos::Known(&items), Some(&events(vec![review])), &mut kept, time(15, 11), RULES).notices.is_empty());
+        // Not to be told of as it came due: not missed.
+        let mut kept = Kept::default();
+        look(Todos::Known(&items), None, &mut kept, time(14, 0), RULES);
+        look(Todos::Was(&items), None, &mut kept, time(14, 10), RULES);
+        look(Todos::Off, None, &mut kept, time(14, 20), RULES);
+        look(Todos::Off, None, &mut kept, time(15, 9), RULES);
+        assert!(look(Todos::Known(&items), None, &mut kept, time(15, 10), RULES).notices.is_empty());
     }
 
     #[test]

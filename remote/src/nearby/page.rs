@@ -283,6 +283,8 @@ struct Offer {
     moved: Instant,
     progress: Instant,
     begun: bool,
+    /// How many of its pieces are being read now: it is not given up meanwhile, however slow its drive.
+    reading: usize,
     waits: Duration,
 }
 
@@ -333,7 +335,7 @@ impl Offer {
 
     /// Whether it waited too long for its phone to fetch it (see `Pages::expire`).
     fn waited_out(&self) -> bool {
-        self.moved.elapsed() > if self.begun { WAITS } else { self.waits }
+        self.reading == 0 && self.moved.elapsed() > if self.begun { WAITS } else { self.waits }
     }
 }
 
@@ -380,7 +382,7 @@ impl Pages {
             }
         }
         let fetched = vec![0; sent.len()];
-        let offer = Offer { job, sent, round: fetched.clone(), fetched, gained: Instant::now(), going, told: told.clone(), moved: Instant::now(), progress: Instant::now(), begun: false, waits };
+        let offer = Offer { job, sent, round: fetched.clone(), fetched, gained: Instant::now(), going, told: told.clone(), moved: Instant::now(), progress: Instant::now(), begun: false, reading: 0, waits };
         if offer.listing().to_string().len() > LISTED_MOST {
             tell(State::Failed { why: "too many things to list for a phone at once".into() });
             return;
@@ -486,7 +488,7 @@ impl Pages {
             return Err((416, "beyond the file"));
         }
         let wanted = (sent.size - from).min(PIECE as u64) as usize;
-        let bytes = match (&sent.path, &sent.words) {
+        let read = || match (&sent.path, &sent.words) {
             (Some(path), _) => {
                 let mut bytes = vec![0u8; wanted];
                 let mut file = std::fs::File::open(path).map_err(|_| (500, "the file cannot be read"))?;
@@ -494,13 +496,17 @@ impl Pages {
                     return Err((500, "the file was changed"));
                 }
                 file.seek(SeekFrom::Start(from)).and_then(|_| file.read_exact(&mut bytes)).map_err(|_| (500, "the file cannot be read"))?;
-                bytes
+                Ok(bytes)
             }
-            (None, Some(words)) => words.as_bytes()[from as usize..from as usize + wanted].to_vec(),
+            (None, Some(words)) => Ok(words.as_bytes()[from as usize..from as usize + wanted].to_vec()),
             (None, None) => unreachable!("a file or words"),
         };
+        going(&mut self.offered.lock().unwrap(), phone, job)?.reading += 1;
+        let bytes = read();
         let mut offered = self.offered.lock().unwrap();
         let offer = going(&mut offered, phone, job)?;
+        offer.reading -= 1;
+        let bytes = bytes?;
         offer.moves(at, from, from + wanted as u64)?;
         if offer.progress.elapsed() >= PROGRESS_EVERY {
             offer.progress = Instant::now();
@@ -561,7 +567,7 @@ mod tests {
         let now = Instant::now();
         let ago = now - WAITS - Duration::from_secs(1);
         let sent = || Sent { path: None, words: Some("abcdef".into()), name: "a.txt".into(), size: 6, kind: "text/plain" };
-        let mut offer = Offer { job: 1, sent: vec![sent(), sent()], fetched: vec![0, 0], round: vec![0, 0], gained: ago, going: Arc::default(), told: Arc::new(Nobody), moved: ago, progress: now, begun: false, waits: WAITS };
+        let mut offer = Offer { job: 1, sent: vec![sent(), sent()], fetched: vec![0, 0], round: vec![0, 0], gained: ago, reading: 0, going: Arc::default(), told: Arc::new(Nobody), moved: ago, progress: now, begun: false, waits: WAITS };
         let late = |offer: &mut Offer| (offer.moved, offer.gained) = (ago, ago);
         offer.moves(0, 0, 3).unwrap();
         assert!(!offer.waited_out() && offer.gained > ago);

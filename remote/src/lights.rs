@@ -443,25 +443,27 @@ pub fn set(config: &Config, on: bool, light: &Light, superseded: &dyn Fn() -> bo
 /// before. What was sent then may have been dropped by some (see `QUIET`): done again once they were left alone.
 fn set_by(server: &dyn Fn() -> std::io::Result<Client>, strip_leds: u32, on: bool, light: &Light, superseded: &dyn Fn() -> bool, last: &mut Option<Instant>) -> std::io::Result<Option<usize>> {
     let mut hurried = last.is_some_and(|last| last.elapsed() < QUIET);
-    let mut set = None;
-    // (Begun again, a few times at most, should the devices there are change under it.)
-    for _ in 0..TRIES {
+    // (Begun again, a few times at most, should the devices there are change under it, and done again so as well.)
+    let (mut others, mut again) = (0, 0);
+    while others < TRIES {
         match set_those_there(&mut server()?, strip_leds, on, light, superseded, last)? {
             Done::GivenUp => return Ok(None),
             // (Those sent something may have dropped it, and are told as OpenRGB has them, not as they are.)
-            Done::Others => (hurried, set) = (true, None),
-            Done::Set { devices, doubtful } if !hurried && !doubtful => return Ok(Some(devices)),
-            Done::Set { devices, .. } => {
-                set = Some(devices);
+            Done::Others => (hurried, others) = (true, others + 1),
+            Done::Set { devices, doubtful } if (!hurried && !doubtful) || again == AGAIN_MOST => return Ok(Some(devices)),
+            Done::Set { .. } => {
                 if !waited(QUIET.saturating_sub(last.map_or(QUIET, |last| last.elapsed())), superseded) {
                     return Ok(None);
                 }
-                hurried = false;
+                (hurried, again) = (false, again + 1);
             }
         }
     }
-    set.map(Some).ok_or_else(|| std::io::Error::other("the lighting devices keep changing"))
+    Err(std::io::Error::other("the lighting devices keep changing"))
 }
+
+/// How many times the devices are set again at most, left alone before each.
+const AGAIN_MOST: usize = 2;
 
 /// Waits `long`, false where the lights are wanted otherwise by then.
 fn waited(long: Duration, superseded: &dyn Fn() -> bool) -> bool {

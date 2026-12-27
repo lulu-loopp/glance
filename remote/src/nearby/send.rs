@@ -690,21 +690,24 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
     let mut done = 0u64;
     let mut told = Instant::now();
     tell(State::Sending { done, of });
+    // (Given up from here, the device is told: it waits for the rest else, and takes no other sending meanwhile.)
+    let given_up = |error: std::io::Error| {
+        taken_back(&format!("/cancel?sessionId={}", http::escaped(&session)));
+        error
+    };
     for &(id, size, thing, token) in &taken {
+        // (Words the device keeps as a file: their own bytes, as UTF-8.)
+        let opened = |path: &std::path::Path| {
+            let file = std::fs::File::open(path)?;
+            if file.metadata()?.len() == size { Ok(file) } else { Err(changed_since()) }
+        };
+        let mut from: Box<dyn Read> = match thing {
+            Outgoing::File { path, .. } => Box::new(opened(path).map_err(given_up)?),
+            Outgoing::Words { words, .. } => Box::new(std::io::Cursor::new(words.as_bytes())),
+        };
         let mut stream = connect(own, device.address, device.port, device.https, &device.fingerprint, ANSWER)?;
         let path_query = format!("{API}/upload?sessionId={}&fileId={}&token={}", http::escaped(&session), http::escaped(id), http::escaped(token));
         http::ask(&mut stream, "POST", &path_query, &host, size, false)?;
-        // (Words the device keeps as a file: their own bytes, as UTF-8.)
-        let mut from: Box<dyn Read> = match thing {
-            Outgoing::File { path, .. } => {
-                let file = std::fs::File::open(path)?;
-                if file.metadata()?.len() != size {
-                    return Err(changed_since());
-                }
-                Box::new(file)
-            }
-            Outgoing::Words { words, .. } => Box::new(std::io::Cursor::new(words.as_bytes())),
-        };
         let mut chunk = vec![0u8; 256 << 10];
         let mut gone = 0u64;
         loop {
@@ -713,11 +716,18 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
                 taken_back(&format!("/cancel?sessionId={}", http::escaped(&session)));
                 return Ok(Some(State::Cancelled));
             }
-            let read = from.read(&mut chunk)?;
+            let read = match from.read(&mut chunk) {
+                Ok(read) => read,
+                Err(error) => {
+                    drop(stream);
+                    return Err(given_up(error));
+                }
+            };
             gone += read as u64;
             // (Written to meanwhile: the device was told how long it is, and would take what is not whole for all of it.)
             if gone > size || (read == 0 && gone < size) {
-                return Err(changed_since());
+                drop(stream);
+                return Err(given_up(changed_since()));
             }
             if read == 0 {
                 break;
