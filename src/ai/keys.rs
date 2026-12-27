@@ -36,6 +36,11 @@ fn kept_in(dir: &Path, id: &str, env: &[&'static str]) -> Kept {
     env.iter().find(|name| from_env(name).is_some()).map_or(Kept::None, |name| Kept::Env(name))
 }
 
+/// Whether those given can be read now (or none are): none is taken for taken away till then.
+pub fn readable() -> bool {
+    read(&crate::settings::local_dir()).is_ok()
+}
+
 /// The key of provider `id`, as given, else from the first of `env` set (none where neither is: see `kept`).
 pub fn key(id: &str, env: &[&'static str]) -> Option<String> {
     key_in(&crate::settings::local_dir(), id, env)

@@ -319,7 +319,7 @@ impl Offer {
         } else if from == self.round[at] && end > from {
             self.moved = now;
             self.round[at] = end;
-        } else if end != self.round[at] {
+        } else if end != self.round[at] || from == 0 {
             if self.gained.elapsed() > WAITS {
                 return Err((410, "the sending was cancelled"));
             }
@@ -565,5 +565,13 @@ mod tests {
         // (What it never had is still fetched.)
         offer.moves(1, 3, 6).unwrap();
         assert!(!offer.waited_out() && offer.gained > ago);
+        // (Things fetched in a piece each, begun over: each of them moves it, however long they take.)
+        let mut offer = Offer { sent: vec![sent(), sent(), sent()], fetched: vec![6, 6, 0], round: vec![6, 6, 0], begun: true, gained: now, ..offer };
+        for at in 0..2 {
+            offer.moved = ago;
+            offer.moves(at, 0, 6).unwrap();
+            assert!(!offer.waited_out(), "{at}");
+            offer.gained = ago;
+        }
     }
 }

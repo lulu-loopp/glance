@@ -113,8 +113,16 @@ pub fn now_of(pc: &str) -> Option<String> {
 /// The PCs paired with this one, as the helper keeps them, in the order they were paired (read where it keeps them,
 /// not asked: none kept, none).
 pub fn paired() -> Vec<Paired> {
-    let config: Option<Value> = crate::phone::remote_config().and_then(|path| std::fs::read_to_string(path).ok()).and_then(|text| serde_json::from_str(&text).ok());
-    paired_of(config.as_ref())
+    read_paired().unwrap_or_default()
+}
+
+/// The same. None: what the helper keeps is there and cannot be read now.
+fn read_paired() -> Option<Vec<Paired>> {
+    let Some(path) = crate::phone::remote_config() else { return Some(Vec::new()) };
+    match std::fs::read_to_string(path) {
+        Ok(text) => Some(paired_of(Some(&serde_json::from_str(&text).ok()?))),
+        Err(error) => (error.kind() == std::io::ErrorKind::NotFound).then(Vec::new),
+    }
 }
 
 /// The PCs paired, as `paired` reads them in the order the user put them (see `ordered`), read again only where the
@@ -132,7 +140,9 @@ pub fn listed() -> Arc<Vec<Paired>> {
     match &*listed {
         Some((read, read_in, paired)) if *read == written && *read_in == order => paired.clone(),
         _ => {
-            let mut paired = paired();
+            // (Not to be read now, they are as they were last read, and read again as they are next asked for: taken for
+            // none, what is known of each, its history too, would be let go of.)
+            let Some(mut paired) = read_paired() else { return listed.as_ref().map(|(.., paired)| paired.clone()).unwrap_or_default() };
             ordered(&mut paired, &order);
             let paired = Arc::new(paired);
             forget_unlisted(&paired);

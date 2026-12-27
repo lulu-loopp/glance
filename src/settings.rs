@@ -1429,7 +1429,7 @@ fn own_folder_in(known: &windows::core::GUID) -> PathBuf {
 #[cfg(windows)]
 impl Settings {
     /// Those kept in `dir`: a missing file means defaults, as does one that is not Glance's (too large, not text, a link),
-    /// put aside as it is (`UNREAD`). An error: they are there and cannot be read now (see `held_back`). A file that does
+    /// put aside as it is (`UNREAD`). An error: they are there and cannot be read now. A file that does
     /// not read whole (written by a later version, or edited by hand) keeps every part of it that does read, the rest as
     /// it would be without it (see `salvaged`); what was left out is noted, and the file as it was kept beside it
     /// (`UNREAD`), as the next save writes over it. Numbers outside what the settings offer are brought within it. Read
@@ -1570,60 +1570,6 @@ impl Settings {
 
 /// The days the station keeps what is not pinned, as its settings offer them.
 pub const STATION_DAYS: [u32; 3] = [1, 7, 30];
-
-/// The settings Glance runs with while its own cannot be read, as they were before anything was changed: nothing is saved
-/// meanwhile, nor is anything let go of that the user's own may say is to stay.
-#[cfg(windows)]
-static HELD_BACK: std::sync::Mutex<Option<Settings>> = std::sync::Mutex::new(None);
-
-/// The settings kept cannot be read: Glance runs with `begun` till they are (see `read_at_last`).
-#[cfg(windows)]
-pub fn hold_back(begun: &Settings) {
-    *HELD_BACK.lock().unwrap() = Some(begun.clone());
-}
-
-/// Whether the settings kept could not be read yet.
-#[cfg(windows)]
-pub fn held_back() -> bool {
-    HELD_BACK.lock().unwrap().is_some()
-}
-
-/// The settings kept in `dir` read at last, where they can be now, with what was changed in `held` meanwhile: `held` from
-/// now on. An error: not yet.
-#[cfg(windows)]
-pub fn read_at_last(dir: &Path, held: &mut Settings) -> std::io::Result<()> {
-    let kept = Settings::load(dir)?;
-    if let Some(begun) = HELD_BACK.lock().unwrap().take() {
-        *held = merged(&kept, &begun, &added_to(&kept, &begun, held));
-    }
-    Ok(())
-}
-
-/// `mine` with each list changed in it since `begun` as `kept` has that list, what is new in `mine` after it: added to while
-/// the user's own was not known (a calendar account, a program kept at hand), and not to be taken for all of it.
-#[cfg(windows)]
-fn added_to(kept: &Settings, begun: &Settings, mine: &Settings) -> Settings {
-    use serde_json::Value;
-    let of = |settings: &Settings| serde_json::to_value(settings).expect("settings as JSON");
-    let (kept, begun, mut with) = (of(kept), of(begun), of(mine));
-    for (name, list) in with.as_object_mut().expect("an object") {
-        if let (Value::Array(list), Value::Array(kept), Value::Array(begun)) = (list, &kept[name.as_str()], &begun[name.as_str()]) {
-            if list != begun {
-                let new: Vec<Value> = list.drain(..).filter(|one| !begun.contains(one) && !kept.contains(one)).collect();
-                *list = kept.iter().cloned().chain(new).collect();
-            }
-        }
-    }
-    serde_json::from_value(with).expect("settings as they were written")
-}
-
-/// The station's settings as it goes by them: while the user's own cannot be read, nothing goes for its days, which may be
-/// more than those Glance begins with.
-#[cfg(windows)]
-pub fn station(settings: &Settings) -> StationSettings {
-    let keep_days = if held_back() { u32::MAX } else { settings.station.keep_days };
-    StationSettings { keep_days, ..settings.station }
-}
 
 /// The lanes of `found` (the AI sources found here now, by their lanes) not found before, as `kept` remembers them,
 /// kept with it: to be turned on. With none kept (settings from before it was kept), all are taken as found before,
@@ -1888,15 +1834,14 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// Settings another program holds as Glance starts are neither put aside nor written over: they are taken up once they
-    /// can be read, with what was changed meanwhile, and nothing on the station goes for its days till then.
+    /// Settings another program holds are neither taken for none, nor put aside, nor written over: they are read once it lets
+    /// go of them.
     #[test]
-    fn settings_that_cannot_be_read_are_taken_up_once_they_can() {
+    fn settings_that_cannot_be_read_are_not_taken_for_none() {
         use std::os::windows::fs::OpenOptionsExt;
         let dir = crate::test_path("settings-held");
         let mut own = Settings::begun();
         (own.skin, own.station.keep_days, own.close_delay_ms) = ("paper".into(), 60, 900);
-        own.storage_folders = vec!["D:\\Kept".into()];
         own.save(&dir).unwrap();
         // (As a program reads a file it copies: no other may write it or take it away.)
         for sharing in [0, 1] {
@@ -1905,18 +1850,8 @@ mod tests {
             drop(held);
             assert!(saved(&dir) && !dir.join(UNREAD).exists());
         }
-        let held = std::fs::File::options().read(true).share_mode(0).open(dir.join(FILE)).unwrap();
-        let mut now = Settings::begun();
-        hold_back(&now);
-        assert!(station(&now).keep_days > 60);
-        now.close_delay_ms = 700;
-        now.storage_folders.push("D:\\Added".into());
-        assert!(read_at_last(&dir, &mut now).is_err() && held_back());
-        drop(held);
-        read_at_last(&dir, &mut now).unwrap();
-        assert!(!held_back());
-        assert_eq!((now.skin.as_str(), now.close_delay_ms, station(&now).keep_days), ("paper", 700, 60));
-        assert_eq!(now.storage_folders, ["D:\\Kept", "D:\\Added"]);
+        let now = Settings::load(&dir).unwrap();
+        assert_eq!((now.skin.as_str(), now.station.keep_days, now.close_delay_ms), ("paper", 60, 900));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

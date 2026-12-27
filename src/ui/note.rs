@@ -904,7 +904,7 @@ impl Writing {
     /// The note `name` in `folder` (none: a new one, taking the next colour round), its words in a box at `rect` in the
     /// window `hwnd`, `pixels` high, in `theme`'s inks, the caret at its start. None where the text services cannot be had.
     pub fn open(hwnd: HWND, rect: RECT, folder: &crate::notes::store::Folder, name: Option<String>, theme: &Theme, pixels: f32) -> Option<Writing> {
-        let read = name.as_ref().and_then(|name| folder.read(name));
+        let read = name.as_ref().and_then(|name| folder.read(name).ok());
         let shown = crate::notes::shown();
         let colour = match &name {
             Some(name) => shown.iter().find(|note| &note.name == name).map(|note| note.colour).unwrap_or_default(),
@@ -1807,7 +1807,7 @@ impl Writing {
         let (tell, told) = std::sync::mpsc::channel();
         let folder = self.store();
         let started = std::thread::Builder::new().name("glance: note read".into()).spawn(move || {
-            let _ = tell.send(folder.read(&name));
+            let _ = tell.send(folder.read(&name).ok());
         });
         self.reading = started.is_ok().then_some((told, self.stamp));
         took

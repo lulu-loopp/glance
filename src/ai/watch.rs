@@ -203,6 +203,9 @@ fn ask_providers(wanted: impl Fn() -> bool, on: impl Fn(Tool) -> bool, ear: Send
             for provider in &super::providers::ALL {
                 let tool = provider.tool;
                 let Some(sign) = provider.sign() else {
+                    if !super::keys::readable() {
+                        continue;
+                    }
                     read.remove(&tool);
                     let heard = if provider.signs_in() { Heard::Unsigned(tool) } else { Heard::Unkeyed(tool) };
                     if unkeyed.insert(tool) && ear.send(heard).is_err() {

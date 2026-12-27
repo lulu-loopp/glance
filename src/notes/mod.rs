@@ -256,6 +256,8 @@ fn follow() {
     }
     // What the folder held as last read: each note's name and file.
     let mut held: Vec<(String, store::Stamp, Colour)> = Vec::new();
+    // The folder last looked through for notes whose save was cut short.
+    let mut recovered: Option<PathBuf> = None;
     // The folder followed (or, while it is not there, the nearest above it that is, for it to come).
     let mut watched: Option<Watch> = None;
     loop {
@@ -267,7 +269,18 @@ fn follow() {
             watched = nearest.and_then(|path| Watch::start(path, &folder.path));
         }
         let begun = Some(Instant::now());
-        let notes = folder.notes();
+        if recovered.as_ref() != Some(&folder.path) {
+            folder.put_back_cut_short();
+            recovered = Some(folder.path.clone());
+        }
+        let (notes, unread) = folder.all(&read_last().notes);
+        // (One is held by another program, which tells of nothing as it lets go of it: looked at again in a moment.)
+        if unread {
+            std::thread::spawn(|| {
+                std::thread::sleep(Duration::from_secs(1));
+                read_again();
+            });
+        }
         let now: Vec<(String, store::Stamp, Colour)> = notes.iter().map(|note| (note.name.clone(), note.stamp, note.colour)).collect();
         let others = now != held || SHOWN.lock().unwrap().is_none();
         // (The to-dos may be others though the notes are not: what was read as they were written here is not taken for them.)

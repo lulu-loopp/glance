@@ -31,6 +31,8 @@ pub struct Local {
     rest: Vec<Component>,
     /// Its file as last read or written here (none: not there).
     stamp: Option<Stamp>,
+    /// Its file is there and could not be read yet: what is in it is not known, and nothing is written.
+    unread: bool,
     pub problem: Option<Problem>,
 }
 
@@ -51,7 +53,7 @@ pub fn property(name: &str, value: &str) -> Property {
 impl Local {
     /// The calendar in `folder` (its file read, if there).
     pub fn open(folder: Folder) -> Local {
-        let mut local = Local { folder, calendar: empty(), rest: Vec::new(), stamp: None, problem: None };
+        let mut local = Local { folder, calendar: empty(), rest: Vec::new(), stamp: None, unread: false, problem: None };
         local.read();
         local
     }
@@ -66,10 +68,15 @@ impl Local {
 
     /// Its file read again where it changed outside since last read or written here (whether it did).
     pub fn refresh(&mut self) -> bool {
-        let now = self.folder.read(FILE).map(|(_, stamp)| stamp);
+        let now = match self.folder.read(FILE) {
+            Ok((_, stamp)) => Some(stamp),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            // (Not to be read now: as it was.)
+            Err(_) => return false,
+        };
         let same = match (&now, &self.stamp) {
             (Some(now), Some(was)) => now.same(was),
-            (None, None) => true,
+            (None, None) => !self.unread,
             _ => false,
         };
         if same {
@@ -81,11 +88,21 @@ impl Local {
 
     fn read(&mut self) {
         self.problem = None;
-        let Some((text, stamp)) = self.folder.read(FILE) else {
-            self.calendar = empty();
-            self.rest.clear();
-            self.stamp = None;
-            return;
+        self.unread = false;
+        let (text, stamp) = match self.folder.read(FILE) {
+            Ok(read) => read,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                self.calendar = empty();
+                self.rest.clear();
+                self.stamp = None;
+                return;
+            }
+            // (What it was last read as stands.)
+            Err(error) => {
+                self.unread = true;
+                self.problem = Some(Problem::Unwritten(error.to_string()));
+                return;
+            }
         };
         self.stamp = Some(stamp);
         match ics::read(text.as_bytes()) {
@@ -106,6 +123,12 @@ impl Local {
     /// iCalendar. Where its file had changed outside, the calendar is as the file is now, and what was written here is
     /// in the conflict's copy named.
     pub fn change(&mut self, edit: impl FnOnce(&mut Component)) -> Result<Written, Problem> {
+        if self.unread {
+            self.read();
+            if let Some(problem) = self.problem.clone().filter(|_| self.unread) {
+                return Err(problem);
+            }
+        }
         if let Some(Problem::Unreadable(wrong)) = &self.problem {
             return Err(Problem::Unreadable(wrong.clone()));
         }
@@ -353,5 +376,30 @@ mod tests {
         // Ended before its first time: taken away.
         assert!(end_before(&mut calendar, "s", &Moment::Utc(at(2026, 12, 1, 1))));
         assert!(calendar.components.is_empty());
+    }
+
+    /// The file held by another program: as Glance starts, nothing is written over it nor put apart, and what is added goes in
+    /// it once it can be read. Held later, the calendar stays as it was last read.
+    #[test]
+    fn a_calendar_held_is_not_taken_for_an_empty_one() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = crate::test_path("calendar-held");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = || Folder { path: dir.clone(), apart: " (conflicted copy)" };
+        let event = |uid: &str| Component { name: "VEVENT".into(), properties: vec![property("UID", uid), property("DTSTART", "20261226T100000")], components: Vec::new() };
+        Local::open(folder()).change(|calendar| calendar.components.push(event("before"))).unwrap();
+        let hold = || std::fs::File::options().read(true).share_mode(0).open(dir.join(FILE)).unwrap();
+        let held = hold();
+        let mut local = Local::open(folder());
+        assert!(matches!(local.change(|calendar| calendar.components.push(event("new"))), Err(Problem::Unwritten(_))));
+        assert!(!local.refresh());
+        drop(held);
+        assert!(matches!(local.change(|calendar| calendar.components.push(event("new"))).unwrap(), Written::Done(_)));
+        let held = hold();
+        assert!(!local.refresh() && local.calendar().components.len() == 2);
+        drop(held);
+        assert_eq!((Local::open(folder()).calendar().components.len(), std::fs::read_dir(&dir).unwrap().count()), (2, 1));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

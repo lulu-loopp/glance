@@ -838,9 +838,13 @@ pub fn start(told: impl Fn() + Send + 'static) {
         publish_own(&own);
     }
     told();
+    let mut unwritten = false;
     let _ = std::thread::Builder::new().name("glance: calendar".into()).spawn(move || loop {
-        let (own, _) = WRITE.wait_timeout_while(OWN.lock().unwrap(), LOOK, |own| own.waiting.is_empty()).unwrap();
-        let mut own = own;
+        // (Not written the last time, it is tried again in a while.)
+        let mut own = match unwritten {
+            true => WRITE.wait_timeout(OWN.lock().unwrap(), AGAIN).unwrap().0,
+            false => WRITE.wait_timeout_while(OWN.lock().unwrap(), LOOK, |own| own.waiting.is_empty()).unwrap().0,
+        };
         read_back(&mut own);
         if own.waiting.is_empty() && own.back.is_empty() {
             // Looked at again: read where it changed outside (and nothing waits to be written over it).
@@ -855,7 +859,8 @@ pub fn start(told: impl Fn() + Send + 'static) {
         }
         // (Those put back first: what was changed here since is so of them.)
         let back = own.back.clone();
-        let waiting: Vec<Edit> = back.iter().map(|text| again(text)).chain(std::mem::take(&mut own.waiting)).collect();
+        let changes = std::mem::take(&mut own.waiting);
+        let waiting: Vec<Edit> = back.iter().map(|text| again(text)).chain(changes.iter().cloned()).collect();
         let mut local = own.local.take().expect("opened by start");
         drop(own);
         let written = local.change(|calendar| {
@@ -868,7 +873,14 @@ pub fn start(told: impl Fn() + Send + 'static) {
             own.apart = Some(name.clone());
         }
         if let Err(problem) = &written {
-            crate::journal::note(format!("calendar: not written ({problem:?})"));
+            if !unwritten {
+                crate::journal::note(format!("calendar: not written ({problem:?})"));
+            }
+        }
+        // (Its file held, or its disk full: what was changed here stays, before what was since, till it is written.)
+        unwritten = matches!(written, Err(local::Problem::Unwritten(_)));
+        if unwritten {
+            own.waiting.splice(0..0, changes);
         }
         if written.is_ok() && !back.is_empty() {
             own.back.retain(|text| !back.contains(text));
@@ -888,6 +900,8 @@ pub fn start(told: impl Fn() + Send + 'static) {
 }
 
 const LOOK: std::time::Duration = std::time::Duration::from_secs(20);
+/// How long after the local calendar could not be written it is tried again (or as another change is made).
+const AGAIN: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// An occurrence shown: the calendar it is of (its place among the snapshot's), the occurrence, its colour (its own,
 /// else its calendar's), and whether it may be changed.

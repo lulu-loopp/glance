@@ -211,7 +211,7 @@ impl Keep {
             // made for them.)
             let on_it: HashSet<String> = keep.shelf.items.iter().flat_map(|item| item.what.own_files()).map(str::to_string).collect();
             let files: Vec<_> = files.iter().zip(names).collect();
-            keep.room_for(files.iter().filter(|(_, file)| !on_it.contains(file)).map(|((_, _, size), _)| size).sum())?;
+            keep.room_for(files.iter().filter(|((source, ..), file)| !on_it.contains(file) && (source.exists() || keep.folder.path(file).exists())).map(|((_, _, size), _)| size).sum())?;
             let (mut arrived, mut put) = (Vec::new(), Vec::new());
             let mut own_bytes = 0;
             for ((source, name, _), file) in files {
@@ -231,8 +231,8 @@ impl Keep {
                 if !on_it.contains(&one.file) {
                     own_bytes += size;
                     put.push(one.clone());
+                    arrived.push((one, size));
                 }
-                arrived.push((one, size));
             }
             let id = (!put.is_empty()).then(|| keep.shelf.arrived(put, from, now_ms, own_bytes, joins));
             Ok((arrived, id))
@@ -678,8 +678,8 @@ mod tests {
         drop(other);
         let saved = Folder::at(dir).load().unwrap().items.len();
         assert_eq!((words, files), (false, false), "said to be taken in (their receipts go), {saved} saved");
-        for now in [3, 4] {
-            assert_eq!(keep.arrived("s", &sent, from.clone(), now, true).unwrap().len(), 1);
+        for (now, new) in [(3, 1), (4, 0)] {
+            assert_eq!(keep.arrived("s", &sent, from.clone(), now, true).unwrap().len(), new);
         }
         assert_eq!(keep.shelf.items.len(), 2);
     }

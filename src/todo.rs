@@ -559,6 +559,8 @@ struct State {
     /// Which of them the last write was of, where it failed: what is made here is on no disk yet, and is written again (see
     /// `AGAIN`).
     failed: Option<u64>,
+    /// It is being written now.
+    writing: bool,
     /// Where each item ticked here was among those not done, to go back there unticked (see `List::tick`).
     was: Vec<(Item, usize)>,
 }
@@ -599,7 +601,7 @@ fn place(list: &List, n: usize, item: &Item) -> Option<usize> {
 
 impl Todos {
     pub const fn new(within: &'static dyn Within) -> Todos {
-        Todos { within, state: Mutex::new(State { name: None, list: List { lines: Vec::new(), ended: false }, stamp: None, seen: None, wrote: None, made: 0, written: 0, failed: None, was: Vec::new() }), write: Condvar::new(), wrote: Condvar::new() }
+        Todos { within, state: Mutex::new(State { name: None, list: List { lines: Vec::new(), ended: false }, stamp: None, seen: None, wrote: None, made: 0, written: 0, failed: None, writing: false, was: Vec::new() }), write: Condvar::new(), wrote: Condvar::new() }
     }
 
     /// As the notes read last have it, where nothing made here waits to be written.
@@ -705,11 +707,13 @@ impl Todos {
                     None => self.write.wait_while(state, |state| state.made == state.written).unwrap(),
                 };
                 let name = state.name.get_or_insert_with(|| self.within.name().to_string()).clone();
+                state.writing = true;
                 (state.made, name, state.list.written(), state.stamp)
             };
             let folder = self.within.folder();
             let written = folder.write(&name, &text, was);
             let mut state = self.state.lock().unwrap();
+            state.writing = false;
             let failed = state.failed.take();
             match written {
                 Ok(written) => {
@@ -746,7 +750,7 @@ impl Todos {
     /// the note as it is here is put in the folder `aside`, as a note that cannot be kept is, not lost with it.
     pub fn ends(&self, most: Duration, aside: &Path) {
         let state = self.state.lock().unwrap();
-        let state = self.wrote.wait_timeout_while(state, most, |state| state.made != state.written && state.failed != Some(state.made)).unwrap().0;
+        let state = self.wrote.wait_timeout_while(state, most, |state| state.writing || (state.made != state.written && state.failed != Some(state.made))).unwrap().0;
         if state.made == state.written {
             return;
         }

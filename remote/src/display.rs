@@ -536,6 +536,11 @@ fn stands_by(name: &str, monitor: HANDLE) -> Option<bool> {
     said
 }
 
+/// Each monitor there asked ahead whether it stands by (see `stands_by`), that none waits on it as the screens are put out.
+pub fn ask_ahead() {
+    each_monitor(|_, name, _, _, monitor| _ = stands_by(&name, monitor));
+}
+
 /// What `monitor` says it can do (MCCS' capabilities string), where it says so.
 fn capabilities(monitor: HANDLE) -> Option<String> {
     let mut length = 0u32;

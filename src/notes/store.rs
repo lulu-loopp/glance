@@ -101,8 +101,16 @@ pub struct Folder {
 
 impl Folder {
     /// The notes in it, the last written first.
+    #[cfg(test)]
     pub fn notes(&self) -> Vec<Note> {
+        self.all(&[]).0
+    }
+
+    /// The notes in it, the last written first, and whether one of them (or the folder) is there and could not be read now:
+    /// it is as it was among those `before`, or, not there, left out, and the folder is to be read again in a moment.
+    pub fn all(&self, before: &[Note]) -> (Vec<Note>, bool) {
         let kept = self.kept();
+        let unread = std::cell::Cell::new(false);
         let mut notes: Vec<Note> = std::fs::read_dir(&self.path)
             .into_iter()
             .flatten()
@@ -110,21 +118,43 @@ impl Folder {
             .filter(|entry| entry.path().extension().is_some_and(|extension| extension.eq_ignore_ascii_case("md")) && entry.file_type().is_ok_and(|kind| kind.is_file()))
             .filter_map(|entry| {
                 let name = entry.file_name().to_string_lossy().into_owned();
-                let (text, stamp) = self.read(&name)?;
+                let (text, stamp) = match self.read(&name) {
+                    Ok(read) => read,
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+                    Err(_) => {
+                        unread.set(true);
+                        return before.iter().find(|note| note.name == name).cloned();
+                    }
+                };
                 let colour = kept.colours.get(&name).copied().unwrap_or_default();
                 Some(Note { name, text, colour, stamp })
             })
             .collect();
         notes.sort_by(|a, b| b.stamp.written_ms.cmp(&a.stamp.written_ms).then_with(|| a.name.cmp(&b.name)));
-        notes
+        (notes, unread.get())
     }
 
-    /// The note `name`'s words and its file as it is now; none where it is gone (or not to be read).
-    pub fn read(&self, name: &str) -> Option<(String, Stamp)> {
+    /// The note `name`'s words and its file as it is now.
+    pub fn read(&self, name: &str) -> std::io::Result<(String, Stamp)> {
         let path = self.path.join(name);
-        let bytes = std::fs::read(&path).ok()?;
-        let written = written_ms(&path)?;
-        Some((decoded(&bytes).0, Stamp::of(&bytes, written)))
+        let bytes = std::fs::read(&path)?;
+        let written = written_ms(&path).ok_or(std::io::ErrorKind::NotFound)?;
+        Ok((decoded(&bytes).0, Stamp::of(&bytes, written)))
+    }
+
+    /// The notes a save was cut short in (a power cut, between its two moves: see `put_over`) put back in their places as they
+    /// were before it: each is there under the name it was moved aside to, and its own has no file.
+    pub fn put_back_cut_short(&self) {
+        for entry in std::fs::read_dir(&self.path).into_iter().flatten().flatten() {
+            let aside = entry.file_name().to_string_lossy().into_owned();
+            let Some((name, own)) = aside.strip_prefix('.').and_then(|aside| aside.strip_suffix(".glance-was")).and_then(|aside| aside.rsplit_once('.')) else { continue };
+            // (A name cut to fit is not the note's: see `hidden`.)
+            let whole = own.len() == 16 && own.bytes().all(|byte| byte.is_ascii_hexdigit()) && name.to_lowercase().ends_with(".md");
+            if whole && matches!(self.path.join(name).try_exists(), Ok(false)) {
+                let done = crate::os::move_new(&entry.path(), &self.path.join(name));
+                crate::journal::note(format!("notes: a save of {name} was cut short; it is as it was before it ({done:?})"));
+            }
+        }
     }
 
     /// The note `name`'s file as it is now, if it is there.
@@ -138,7 +168,11 @@ impl Folder {
     /// here, whose file must not be there yet): in its place, unless it was changed outside since (see `Written`).
     pub fn write(&self, name: &str, text: &str, was: Option<Stamp>) -> std::io::Result<Written> {
         std::fs::create_dir_all(&self.path)?;
-        let now = std::fs::read(self.path.join(name)).ok();
+        // (There and not to be read now, whether it was changed is not known: written later.)
+        let now = match std::fs::read(self.path.join(name)) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            read => Some(read?),
+        };
         let changed_outside = match (was, &now) {
             // (One whose words were not all read: never written over.)
             (Some(was), Some(now)) => !was.same(&Stamp::of(now, 0)) || !decoded(now).1,
@@ -292,7 +326,8 @@ impl Folder {
     fn hidden(&self, name: &str, what: &str) -> PathBuf {
         let own = RandomState::new().build_hasher().finish();
         // (Of a long name its beginning, that the whole is no longer than a name may be.)
-        let name: String = name.chars().take(100).collect();
+        let mut room = 210;
+        let name: String = name.chars().take_while(|c| { room -= c.len_utf16() as i32; room >= 0 }).collect();
         self.path.join(format!(".{name}.{own:016x}.glance-{what}"))
     }
 
@@ -625,6 +660,34 @@ mod tests {
         assert_eq!(std::fs::read_to_string(folder.path.join(".a.md.glance-was")).unwrap(), "left by a save cut short");
         assert_eq!(std::fs::read_dir(&folder.path).unwrap().count(), 2, "its own taken away");
         assert_eq!(folder.read("a.md").unwrap().0, "two");
+        let _ = std::fs::remove_dir_all(&folder.path);
+    }
+
+    /// A save cut short between its two moves: the note is there again as it was, under its own name, and one whose name has a
+    /// file is left as it is. One held by another program is as it was read before, not gone, and is not written over nor
+    /// put apart for that.
+    #[test]
+    fn a_note_cut_short_or_held_is_not_gone() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = folder("cut-between");
+        let Written::Done(_) = folder.write("待办.md", "- [ ] one", None).unwrap() else { panic!("written") };
+        crate::os::move_new(&folder.path.join("待办.md"), &folder.hidden("待办.md", "was")).unwrap();
+        folder.write("b.md", "b", None).unwrap();
+        std::fs::write(folder.hidden("b.md", "was"), "before").unwrap();
+        assert_eq!(folder.notes().len(), 1);
+        folder.put_back_cut_short();
+        let notes = folder.notes();
+        assert_eq!(notes.len(), 2);
+        assert_eq!((folder.read("待办.md").unwrap().0.as_str(), folder.read("b.md").unwrap().0.as_str()), ("- [ ] one", "b"));
+
+        let held = std::fs::File::options().read(true).share_mode(0).open(folder.path.join("待办.md")).unwrap();
+        let (now, unread) = folder.all(&notes);
+        assert!(unread && now.len() == 2 && now.iter().any(|note| note.text == "- [ ] one"));
+        let stamp = notes.iter().find(|note| note.name == "待办.md").unwrap().stamp;
+        assert!(folder.write("待办.md", "- [ ] two", Some(stamp)).is_err());
+        drop(held);
+        assert!(matches!(folder.write("待办.md", "- [ ] two", Some(stamp)).unwrap(), Written::Done(_)));
+        assert!(!folder.all(&notes).1 && folder.notes().len() == 2);
         let _ = std::fs::remove_dir_all(&folder.path);
     }
 

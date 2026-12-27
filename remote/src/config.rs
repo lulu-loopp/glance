@@ -291,8 +291,15 @@ impl Config {
 
     /// The configuration kept (or a new one), with the one key of before
     /// as a phone of its own.
+    /// Where it cannot be read now (another program holds it), it is as it was last read: taken for none, every PC and
+    /// phone paired would be told that it is not.
     pub fn load() -> Config {
-        Config::read().unwrap_or_default()
+        static LAST: std::sync::Mutex<Option<Config>> = std::sync::Mutex::new(None);
+        let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Ok(config) = Config::read() {
+            *last = Some(config);
+        }
+        last.clone().unwrap_or_default()
     }
 
     /// Whether what is kept can be read (or nothing is kept yet).

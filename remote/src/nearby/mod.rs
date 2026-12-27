@@ -25,6 +25,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -847,6 +848,8 @@ pub struct Receiver {
     pub room: Room,
     /// The receivings over whose receipt could not be written yet (see `write_receipts`).
     unwritten: Mutex<Vec<Unwritten>>,
+    /// What was written down of a receiving the helper ended in could not be read as it started: tried again.
+    unread: AtomicBool,
     /// This PC across networks: its room on the introducer, the tunnels to and from paired PCs (see `across`).
     pub across: Arc<across::Across>,
 }
@@ -909,7 +912,11 @@ fn named_by_receipts(receipts: &Path) -> Option<std::collections::HashSet<String
         } else if path.extension().is_some_and(|extension| extension == "json") {
             Some(serde_json::from_slice::<Receipt>(&std::fs::read(&path).ok()?).ok()?)
         } else if path.extension().is_some_and(|extension| extension == SoFar::KIND) {
-            SoFar::read(&std::fs::read(&path).ok()?)
+            let (receipt, whole) = SoFar::read(&std::fs::read(&path).ok()?);
+            if !whole {
+                return None;
+            }
+            receipt
         } else {
             None
         };
@@ -918,18 +925,46 @@ fn named_by_receipts(receipts: &Path) -> Option<std::collections::HashSet<String
     Some(named)
 }
 
-/// The sendings a helper that ended was receiving, over: each written down in `receipts` as they came (see `SoFar`)
-/// given the receipt of what came whole of it and is still in `inbox`. (One whose receipt was written, and taken in
-/// since, has nothing there.) Those whose receipt cannot be written now are given back, for later. Glance is `told` of each:
-/// it may have looked for what came before its receipt was there.
-fn ended_with_the_helper(receipts: &Path, inbox: &Path, told: &dyn Told) -> Vec<Unwritten> {
-    let mut unwritten = Vec::new();
-    let Ok(entries) = std::fs::read_dir(receipts) else { return unwritten };
+/// The sendings a helper that ended was receiving, over: each written down in `receipts` as they came (see `SoFar`), all
+/// but one that is `going`, given the receipt of what came whole of it and is still in `inbox`. (One whose receipt was
+/// written, and taken in since, has nothing there.) Those whose receipt cannot be written now are given back, for later, and
+/// whether one could not be read now. Glance is `told` of each: it may have looked for what came before its receipt was
+/// there.
+fn ended_with_the_helper(receipts: &Path, inbox: &Path, told: &dyn Told) -> (Vec<Unwritten>, bool) {
+    let (mut unwritten, mut unread) = (Vec::new(), false);
+    let entries = match std::fs::read_dir(receipts) {
+        Ok(entries) => entries,
+        Err(error) => return (unwritten, error.kind() != std::io::ErrorKind::NotFound),
+    };
     for path in entries.flatten().map(|entry| entry.path()).filter(|path| path.extension().is_some_and(|extension| extension == SoFar::KIND)) {
-        let Ok(read) = std::fs::read(&path) else { continue };
-        // (Cut off before it said whose, nothing of it was answered as received: each file is only once that is on the disk.)
-        if let Some(mut receipt) = SoFar::read(&read) {
-            receipt.files.retain(|came| inbox.join(&came.file).is_file());
+        // (Its receipt is there: written, and this not taken away after. That one stands as it is, its files by their
+        // places in it: some of them may be on the station already.)
+        match std::fs::read(path.with_extension("json")) {
+            Ok(there) if serde_json::from_slice::<Receipt>(&there).is_ok() => {
+                let _ = std::fs::remove_file(&path);
+                continue;
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => {
+                unread = true;
+                continue;
+            }
+        }
+        let Ok(read) = std::fs::read(&path) else {
+            unread = true;
+            continue;
+        };
+        let (receipt, whole) = SoFar::read(&read);
+        // (Part of it lost, in a power cut under a version that did not see it onto the disk: what else came is not known,
+        // and stays in the inbox while this is there, see `Receipt::BROKEN`.)
+        if !whole {
+            let _ = std::fs::write(receipts.join(format!("{}-lost.{}", path.file_stem().unwrap_or_default().to_string_lossy(), Receipt::BROKEN)), &read);
+            crate::journal::note(format!("nearby: what was written down of a sending is broken, what came of it stays in the inbox ({})", path.display()));
+        }
+        if let Some(mut receipt) = receipt {
+            // (One that cannot be looked at now is not gone.)
+            receipt.files.retain(|came| std::fs::metadata(inbox.join(&came.file)).map_or_else(|error| error.kind() != std::io::ErrorKind::NotFound, |meta| meta.is_file()));
             crate::journal::note(format!("nearby: the helper ended before the sending of {} did: {} files came", receipt.from.alias, receipt.files.len()));
             if !receipt.files.is_empty() {
                 let over = Unwritten { receipt, so_far: path, short: Some("the helper ended".into()) };
@@ -942,7 +977,7 @@ fn ended_with_the_helper(receipts: &Path, inbox: &Path, told: &dyn Told) -> Vec<
         }
         let _ = std::fs::remove_file(&path);
     }
-    unwritten
+    (unwritten, unread)
 }
 
 /// A receiving over: its receipt, to take the place of what was written down of it as it came (`so_far`), and why it ended
@@ -984,7 +1019,7 @@ impl Receiver {
         info.fingerprint = own.fingerprint.clone();
         info.version = VERSION.into();
         let receipts = Receipt::folder(&inbox);
-        let unwritten = ended_with_the_helper(&receipts, &inbox, &*told);
+        let (unwritten, unread) = ended_with_the_helper(&receipts, &inbox, &*told);
         // What a helper that ended was writing will not come whole, and what it wrote with no receipt written for it
         // (a receiving or a fetch cut off before it was) is no one's: gone. Only where every receipt could be read:
         // one that could not (held open meanwhile, or broken) may name what would be taken for no one's.
@@ -997,7 +1032,7 @@ impl Receiver {
                 let _ = std::fs::remove_file(entry.path());
             }
         }
-        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), player: pcs::Player::default(), listings: pcs::Listings::default(), room: Room::default(), unwritten: Mutex::new(unwritten), across })
+        Ok(Receiver { own, info, tls, inbox, receipts, told, kept: Box::new(kept), keep: Box::new(keep), session: Mutex::new(None), asking: Mutex::new(None), devices: Mutex::default(), addresses: Mutex::default(), callers: Mutex::default(), pages: page::Pages::default(), pairings: pair::Pairings::default(), mirror: pcs::Mirror::default(), player: pcs::Player::default(), listings: pcs::Listings::default(), room: Room::default(), unwritten: Mutex::new(unwritten), unread: AtomicBool::new(unread), across })
     }
 
     /// Serves what comes to `listener`, a thread to each, for as long as it listens.
@@ -1251,8 +1286,9 @@ impl Receiver {
                 }
                 device.proven = there;
             }
+            // (Read once, if at all, for however many are looked through.)
+            let kept = std::cell::LazyCell::new(|| (self.kept)());
             let known = |fingerprint: &str| {
-                let kept = (self.kept)();
                 kept.paired_with(fingerprint).is_some() || kept.added.iter().any(|added| added.fingerprint.eq_ignore_ascii_case(fingerprint))
             };
             if was.is_none() && !room_for(&mut devices, &device, known) {
@@ -1596,6 +1632,12 @@ impl Receiver {
     pub fn expire(&self) {
         self.write_receipts();
         let mut session = self.session.lock().unwrap();
+        // (With none going: what one is written down in as it comes is its own.)
+        if session.is_none() && self.unread.load(Ordering::Relaxed) {
+            let (unwritten, unread) = ended_with_the_helper(&self.receipts, &self.inbox, &*self.told);
+            self.unread.store(unread, Ordering::Relaxed);
+            self.unwritten.lock().unwrap().extend(unwritten);
+        }
         if session.as_ref().is_some_and(|going| going.touched.elapsed() > IDLE && going.files.values().all(|file| !file.writing)) {
             let stale = session.take().unwrap();
             drop(session);
@@ -1761,12 +1803,21 @@ impl SoFar {
         self.out.sync_all()
     }
 
-    /// The receipt of what `read` was written down of, none where it was cut off before it said whose.
-    fn read(read: &[u8]) -> Option<Receipt> {
-        let mut lines = read.split(|byte| *byte == b'\n').skip(1);
-        let mut receipt: Receipt = serde_json::from_slice(lines.next()?).ok()?;
-        receipt.files = lines.filter_map(|line| serde_json::from_slice(line).ok()).collect();
-        Some(receipt)
+    /// The receipt of what `read` was written down of, none where it does not say whose, and whether all that was ever
+    /// answered as received is in it. The last line cut short was not: each is on the disk before its file is answered.
+    fn read(read: &[u8]) -> (Option<Receipt>, bool) {
+        let mut lines = read.split(|byte| *byte == b'\n').skip(1).peekable();
+        let cut = |line: &[u8], last: bool| last && !line.contains(&0);
+        let Some(first) = lines.next() else { return (None, read.is_empty()) };
+        let Ok(mut receipt) = serde_json::from_slice::<Receipt>(first) else { return (None, cut(first, lines.peek().is_none())) };
+        let mut whole = true;
+        while let Some(line) = lines.next() {
+            match serde_json::from_slice(line) {
+                Ok(came) => receipt.files.push(came),
+                Err(_) => whole &= cut(line, lines.peek().is_none()),
+            }
+        }
+        (Some(receipt), whole)
     }
 
     fn over(self) {

@@ -284,10 +284,7 @@ impl App {
             change(&mut held);
             // Written to the disk on another thread: whoever changed them goes on (the settings window, every
             // window's thread), and the lock is not held while the disk is.
-            // (Not over the user's own while those cannot be read.)
-            if !settings::held_back() {
-                save_later(held.clone(), self.config.clone());
-            }
+            save_later(held.clone(), self.config.clone());
             // Still under the lock: two changes at once reach the panel in
             // the order they were made, the later last.
             self.controller.apply(&held);
@@ -331,10 +328,6 @@ impl App {
     /// `prefs::connects_limits`). A source is found by its records on this PC (see `ai::recorded_here`), a provider by
     /// its key too (given in Glance, or in a variable: read as Glance starts). Whether the settings changed.
     pub fn follow_ai_found(&self) -> bool {
-        // (Which were found before is not known while the settings cannot be read.)
-        if settings::held_back() {
-            return false;
-        }
         let recorded = ai::recorded_here();
         // (A provider found by its keys, or by its tool's sign-in here: one read by a sign-in alone has no keys to find.)
         let keyed = |lane: &str| {
@@ -715,8 +708,7 @@ pub fn run() {
     journal::write_apart();
     let config = settings::config_dir();
     update::note_settings_found(settings::saved(&config));
-    // (Not to be read now, they are tried again below.)
-    let kept = Settings::load(&config);
+    let mut settings = settings_at_last(&config);
 
     // Started elevated (an earlier version's task, a build run by hand), Glance reads the sensors itself, and does
     // what the sensors' process does as it starts (see elevation.rs): its task kept, the driver in place.
@@ -736,20 +728,9 @@ pub fn run() {
     if elevation::is_elevated() {
         openrgb::watch();
     }
-    // (Another program holds a file for a moment: by now it has let go of it. Else Glance starts all the same, with those it
-    // begins with, and takes the user's own up once they can be read.)
-    let (mut settings, unread) = match kept.or_else(|_| Settings::load(&config)) {
-        Ok(settings) => (settings, None),
-        Err(error) => (Settings::begun(), Some(error)),
-    };
     // Each GPU by the number it was given.
     let new_gpus = settings::slot_gpus(&mut info.gpus, &mut settings.gpu_slots);
     let gpu_slots = settings.gpu_slots.clone();
-    if let Some(error) = unread {
-        journal::note(format!("settings: they cannot be read now, tried again till they can ({error})"));
-        settings::hold_back(&settings);
-        thread::Builder::new().name("glance: settings read".into()).spawn(take_settings_up).expect("a thread started");
-    }
     let controller = Arc::new(Controller::new(info, &settings));
     let _ = APP.set(App { controller: controller.clone(), settings: Mutex::new(settings), config });
     if new_gpus {
@@ -966,31 +947,68 @@ static SAVED: std::sync::Condvar = std::sync::Condvar::new();
 #[cfg(windows)]
 const SETTINGS_TOLD_AFTER: Duration = Duration::from_secs(10);
 
-/// The settings kept, which could not be read as Glance started, tried again each second and taken up once they can be.
+/// The settings kept in `config`, waited for where they cannot be read now (another program holds the file for a moment).
+/// Glance does not run without them: by those it begins with, the notes would be looked for in another folder, the
+/// calendars' accounts be taken for let go of, and what comes be kept where, and for as long as, the user did not say.
+/// Where it takes long, the user is told, and may have it end.
 #[cfg(windows)]
-fn take_settings_up() {
-    let started = Instant::now();
-    let mut told = false;
+fn settings_at_last(config: &std::path::Path) -> Settings {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use windows::Win32::UI::WindowsAndMessaging::{FindWindowW, GetWindowThreadProcessId, MessageBoxW, PostMessageW, IDCANCEL, MB_ICONWARNING, MB_RETRYCANCEL, MB_SETFOREGROUND, MB_TOPMOST, WM_CLOSE};
+    static WAITED_FOR: AtomicBool = AtomicBool::new(true);
+    let zh = os::speaks_chinese();
+    let title = windows::core::HSTRING::from(if zh { "无法读取 Glance 设置" } else { "Couldn't read Glance's settings" });
+    let mut since = Instant::now();
+    let mut said = false;
+    let mut telling: Option<thread::JoinHandle<()>> = None;
     loop {
-        thread::sleep(Duration::from_secs(1));
-        // (It is set just after this thread is started.)
-        let Some(app) = running() else { continue };
-        let read = settings::read_at_last(&app.config, &mut app.settings.lock().unwrap());
-        let Err(error) = read else { break };
-        if !told && started.elapsed() > SETTINGS_TOLD_AFTER {
-            told = true;
-            journal::note(format!("settings: they cannot be read still ({error})"));
-            let lang = update::language();
-            tray::notify(
-                lang.pick("无法读取设置", "Couldn't read your settings"),
-                lang.pick("设置文件被其他程序占用或无法访问。Glance 暂用默认设置，期间的更改在文件可以读取后保存。", "The settings file is in use or can't be accessed. Glance is using the default settings for now, and saves your changes once the file can be read."),
-            );
+        match Settings::load(config) {
+            Ok(settings) => {
+                WAITED_FOR.store(false, Ordering::SeqCst);
+                if telling.is_some_and(|telling| !telling.is_finished()) {
+                    // (Nothing more to tell: this program's own box, and no other of that title.)
+                    let _ = unsafe { FindWindowW(windows::core::w!("#32770"), &title) }.map(|told| unsafe {
+                        let mut process = 0;
+                        GetWindowThreadProcessId(told, Some(&mut process));
+                        if process == std::process::id() {
+                            let _ = PostMessageW(Some(told), WM_CLOSE, Default::default(), Default::default());
+                        }
+                    });
+                }
+                if said {
+                    journal::note("settings: read at last");
+                }
+                return settings;
+            }
+            Err(error) if !said => {
+                said = true;
+                journal::note(format!("settings: they cannot be read now, waited for ({error})"));
+            }
+            Err(_) => {}
         }
+        if since.elapsed() > SETTINGS_TOLD_AFTER && telling.as_ref().is_none_or(thread::JoinHandle::is_finished) {
+            // (Waited for on, as the user chose: told again as long after.)
+            if telling.take().is_some() {
+                since = Instant::now();
+                continue;
+            }
+            let title = title.clone();
+            telling = thread::Builder::new().name("glance: settings not read".into()).spawn(move || {
+                let text = if zh {
+                    "设置文件正被其他程序占用，或无法访问。\n\n文件可以读取后，Glance 将自动启动。单击“重试”继续等待，单击“取消”退出 Glance。"
+                } else {
+                    "The settings file is in use by another program, or can't be accessed.\n\nGlance starts as soon as the file can be read. Select Retry to keep waiting, or Cancel to exit Glance."
+                };
+                let pressed = unsafe { MessageBoxW(None, &windows::core::HSTRING::from(text), &title, MB_RETRYCANCEL | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST) };
+                if pressed == IDCANCEL && WAITED_FOR.load(Ordering::SeqCst) {
+                    journal::note("settings: not read, and Glance ended by the user");
+                    journal::written();
+                    std::process::exit(0);
+                }
+            }).ok();
+        }
+        thread::sleep(Duration::from_millis(500));
     }
-    journal::note("settings: read at last");
-    let app = app();
-    app.change(|settings| app.controller.number_gpus(settings));
-    let _ = app.follow_ai_found();
 }
 
 /// Writes `settings` to `dir` on the thread that writes them, after those before.

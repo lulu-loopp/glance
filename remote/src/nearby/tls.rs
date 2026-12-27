@@ -43,10 +43,10 @@ impl Own {
             }
         }
         let (cert, key) = made()?;
-        std::fs::create_dir_all(folder)?;
+        super::private::folder(folder)?;
         // (The key first: a certificate kept without its key is made again.)
-        std::fs::write(&key_at, &key)?;
-        std::fs::write(&cert_at, &cert)?;
+        super::private::write(&key_at, &key)?;
+        super::private::write(&cert_at, &cert)?;
         Own::of(cert, key).ok_or_else(|| std::io::Error::other("the certificate just made does not hold"))
     }
 

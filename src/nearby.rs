@@ -594,7 +594,9 @@ pub fn send(job: u64, to: &str, files: &[Part]) {
 pub fn send_given(job: u64, to: &str, given: &[crate::station::clipboard::Content]) {
     match crate::station::send::outgoing(given, &crate::station::send::folder_of(job)) {
         Ok(files) => send(job, to, &files),
-        Err(unread) => sending(job, unread.into()),
+        // (Cancelled meanwhile, it is that still.)
+        Err(unread) if !UNSENT.lock().unwrap().remove(&job) => sending(job, unread.into()),
+        Err(_) => crate::station::run::ask(crate::station::run::Ask::Sent(job)),
     }
 }
 

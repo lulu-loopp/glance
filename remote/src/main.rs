@@ -1458,6 +1458,7 @@ fn main() -> std::io::Result<()> {
         Config::change(|config| config.darkened = dark)?;
     }
     display::watch();
+    std::thread::spawn(display::ask_ahead);
     // (Over IPv6 as over IPv4: a phone on another network, as across a campus, reaches this PC by its IPv6 address.)
     let listener = nearby::run::listening(config.port).inspect_err(|error| journal::note(format!("port {} cannot be listened on: {error}", config.port)))?;
     // A phone that has lost this PC (its address changed) asks the whole
@@ -1490,10 +1491,12 @@ fn main() -> std::io::Result<()> {
     let _ = Config::change(|_| {});
     // This PC across networks (see `nearby::across`), as its nearby certificate.
     // (A certificate that is there and cannot be read, held by another program as Glance starts, is waited for a while.)
-    let waits_till = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    // (Wanted by nothing, it is not waited for: phones are answered once this is had.)
+    let wanted = config.nearby.runs() || config.phones.iter().any(|phone| phone.device.is_some() && !phone.web);
+    let waits_till = std::time::Instant::now() + std::time::Duration::from_secs(if wanted { 10 } else { 0 });
     let own = loop {
         match nearby::tls::Own::in_folder(&config::folder()) {
-            Err(_) if std::time::Instant::now() < waits_till => std::thread::sleep(std::time::Duration::from_millis(500)),
+            Err(error) if error.kind() != std::io::ErrorKind::StorageFull && std::time::Instant::now() < waits_till => std::thread::sleep(std::time::Duration::from_millis(500)),
             own => break own,
         }
     };

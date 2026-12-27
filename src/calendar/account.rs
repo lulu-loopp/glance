@@ -380,8 +380,7 @@ fn told() {
 pub fn start(told: impl Fn() + Send + Sync + 'static) {
     *TOLD.lock().unwrap() = Some(Arc::new(told));
     let settings = crate::app().settings.lock().unwrap().clone();
-    // (Which accounts are the user's is not known while the settings cannot be read: none is let go of.)
-    let unmade = if crate::settings::held_back() { Vec::new() } else { disconnected(&settings.calendar_accounts) };
+    let unmade = disconnected(&settings.calendar_accounts);
     follow_settings(&settings);
     unmade.into_iter().for_each(|(key, unmade)| {
         if told_all(unmade) {
@@ -425,10 +424,6 @@ fn disconnected(accounts: &[CalendarAccount]) -> Vec<(String, Vec<MoveOver>)> {
 
 /// The account `who` is of (see `who_key`) that is kept here and not among `accounts`, nor disconnected: its key.
 fn left_of(who: &str, accounts: &[CalendarAccount]) -> Option<String> {
-    // (Which are the user's is not known while the settings cannot be read.)
-    if crate::settings::held_back() {
-        return None;
-    }
     std::fs::read_dir(folder()).into_iter().flatten().flatten().find_map(|entry| {
         let key = entry.file_name().to_str()?.strip_suffix(".json").filter(|key| key.starts_with("acc-"))?.to_string();
         if accounts.iter().any(|account| account.key == key) || folder().join(file(&key, "gone")).exists() {

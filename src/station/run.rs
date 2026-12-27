@@ -380,6 +380,10 @@ pub fn caught(dragged: Dragged, edge: Option<crate::settings::Edge>, lands: Land
     if lands == Lands::Strip {
         return;
     }
+    // (Let go of in one of Glance's own places: it keeps where that is, which may be on the station itself.)
+    if matches!(dragged, Dragged::Dropped(_)) && matches!(lands, Lands::Send | Lands::InUse | Lands::Folders | Lands::Apps) {
+        KEPT_AT_HAND.store(super::drag::under_way(), Ordering::Relaxed);
+    }
     if lands == Lands::Send {
         if let Some(window) = window {
             crate::ui::settings_window::dragged_in(window, dragged);
@@ -427,7 +431,6 @@ pub fn caught(dragged: Dragged, edge: Option<crate::settings::Edge>, lands: Land
         // thread of their own: a path on a drive slow to answer would else hold the station's thread, and the
         // clipboard with it.)
         if let Dragged::Dropped(given) = dragged {
-            KEPT_AT_HAND.store(super::drag::under_way(), Ordering::Relaxed);
             let paths: Vec<std::path::PathBuf> = given.iter().flat_map(|content| if let Content::Files(paths) = content { paths.clone() } else { Vec::new() }).collect();
             let urls: Vec<String> = given.iter().filter_map(|content| if let Content::Text(text) = content { Some(text.trim().to_string()) } else { None }).collect();
             std::thread::spawn(move || {
@@ -713,6 +716,8 @@ fn show_in_explorer(paths: &[std::path::PathBuf]) {
 struct Station {
     /// What it holds is read, and told (see `read`).
     begun: bool,
+    /// The receipts whose things are taken in, and which could not be taken away yet.
+    taken_in: std::collections::HashSet<std::path::PathBuf>,
     keep: Keep,
     window: HWND,
     asks: Receiver<Ask>,
@@ -764,12 +769,12 @@ fn run(asks: Receiver<Ask>) {
             crate::journal::note("station: its window could not be made; no station");
             return;
         };
-        let settings = crate::settings::station(&crate::app().settings.lock().unwrap());
+        let settings = crate::app().settings.lock().unwrap().station;
         // (What an earlier Glance wrote to send, its sendings long over.)
         let _ = std::fs::remove_dir_all(super::send::folder());
         let mut keep = Keep::open(Folder::own(), settings.rules(), settings.always_copy);
         keep.nearby_folder = crate::app().settings.lock().unwrap().nearby_folder.clone();
-        STATION.with_borrow_mut(|station| *station = Some(Station { keep, begun: false, window, asks, listening: false, taken: 0, ours: 0, tries: 0, over: false, apps_over: false, folders_over: false, copied: None, catchers: Default::default(), dragging: None, receiving: None, arrived: None, sending: Default::default(), used: Vec::new(), unfolded: Vec::new(), unfolded_files: Vec::new(), tags_made: 0 }));
+        STATION.with_borrow_mut(|station| *station = Some(Station { keep, begun: false, taken_in: Default::default(), window, asks, listening: false, taken: 0, ours: 0, tries: 0, over: false, apps_over: false, folders_over: false, copied: None, catchers: Default::default(), dragging: None, receiving: None, arrived: None, sending: Default::default(), used: Vec::new(), unfolded: Vec::new(), unfolded_files: Vec::new(), tags_made: 0 }));
         WINDOW.store(window.0 as isize, Ordering::Release);
         let _ = SetTimer(Some(window), EXPIRE, EXPIRE_EVERY_MS, None);
         let _ = SetTimer(Some(window), WATCH, WATCH_EVERY_MS, None);
@@ -787,7 +792,8 @@ fn run(asks: Receiver<Ask>) {
     }
 }
 
-/// Whether what is dragged off the station was let go of in quick launch.
+/// Whether what is dragged off the station was let go of in one of Glance's own places: quick launch, what is to be sent, the
+/// folders whose sizes are told, what a file is in use by.
 static KEPT_AT_HAND: AtomicBool = AtomicBool::new(false);
 
 /// What was asked to be dragged off the station, dragged as one (outside `with_station`: the drag's own loop passes the
@@ -818,7 +824,8 @@ fn drag_off() {
             None => held.for_each(|name| station.keep.folder.let_go(&name)),
         }
         let remove = crate::app().settings.lock().unwrap().station.remove_after_drag;
-        // (Let go of in quick launch, it stays: that keeps where it is, which may be on the station itself, and words not at all.)
+        // (Let go of in one of Glance's own places, it stays: that keeps where it is, which may be on the station itself, and
+        // quick launch keeps no words at all.)
         let stays = sent.is_some() || KEPT_AT_HAND.load(Ordering::Relaxed);
         if remove && dragged == Some(super::drag::Dragged::Taken) && !stays {
             // (Parts of one, the last first: each taken off leaves those before it where they were.)
@@ -1107,6 +1114,14 @@ impl Station {
         self.show();
     }
 
+    /// The receipt at `path` taken in: taken away, or, where it cannot be now, not taken in again.
+    fn receipt_over(&mut self, path: std::path::PathBuf) {
+        match std::fs::remove_file(&path) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => _ = self.taken_in.insert(path),
+            _ => _ = self.taken_in.remove(&path),
+        }
+    }
+
     /// What came from devices nearby (each receipt the helper wrote) taken onto the shelf, files into recent files too,
     /// each receipt taken away once what it holds is kept. One whose files or words cannot be kept now (the station is
     /// full, or they cannot be moved) stays, with those after it, to be taken in again.
@@ -1115,13 +1130,18 @@ impl Station {
         let inbox = folder.join("inbox");
         let mut came = Vec::new();
         for (path, receipt) in crate::nearby::receipts(&folder) {
+            // (Taken in before, and not to be taken away then: words would be put on the station again each time.)
+            if self.taken_in.contains(&path) {
+                self.receipt_over(path);
+                continue;
+            }
             let from = receipt.device();
             let alias = from.alias.clone();
             // (Words: each a thing of its own, never with files.)
             if !receipt.words.is_empty() {
                 match self.keep.words_arrived(&receipt.words, &from, super::now_ms()) {
                     Ok(ids) => {
-                        let _ = std::fs::remove_file(&path);
+                        self.receipt_over(path);
                         came.extend(ids);
                         continue;
                     }
@@ -1137,7 +1157,7 @@ impl Station {
                 match self.keep.arrived_into(&dir, &receipt.files_in(&inbox), from, super::now_ms()) {
                     Ok(taken) => {
                         super::recent::arrived(&taken, &alias);
-                        let _ = std::fs::remove_file(&path);
+                        self.receipt_over(path);
                         if !taken.is_empty() {
                             came.extend(self.keep.shelf.items.last().map(|item| item.id));
                         }
@@ -1163,7 +1183,7 @@ impl Station {
                         .filter_map(|(arrived, size)| Some((given.get(holder.iter().position(|held| held == arrived)?)?.clone()?, *size)))
                         .collect();
                     super::recent::arrived(&listed, &alias);
-                    let _ = std::fs::remove_file(&path);
+                    self.receipt_over(path);
                     // (What holds them: the newest, last. A fetch of which nothing could be kept is over all the same.)
                     let id = (!taken.is_empty()).then(|| self.keep.shelf.items.last().map(|item| item.id)).flatten();
                     came.extend(id);
@@ -1268,6 +1288,7 @@ impl Station {
                 for name in &held {
                     self.keep.folder.hold(name);
                 }
+                self.keep.shelf.given_out(id);
                 return Some(Leaving { id: Some((id, Some(at))), content: Content::Files(vec![path]), stays_here, held });
             }
             Given::Files(paths) => return Some(Leaving { id: None, content: Content::Files(paths), stays_here: false, held: Vec::new() }),
@@ -1284,7 +1305,7 @@ impl Station {
 
     /// The settings as they are now: the shelf's rules, and the clipboard listened to while Recently copied is on.
     fn follow_settings(&mut self) {
-        let settings = crate::settings::station(&crate::app().settings.lock().unwrap());
+        let settings = crate::app().settings.lock().unwrap().station;
         self.keep.rules = settings.rules();
         self.keep.always_copy = settings.always_copy;
         self.keep.nearby_folder = crate::app().settings.lock().unwrap().nearby_folder.clone();
@@ -1306,7 +1327,7 @@ impl Station {
     /// The clipboard changed (or was held by another as it did, and is read again): what is on it taken into Recently
     /// copied, unless it was taken already or the station put it there itself.
     fn copied(&mut self) {
-        let settings = crate::settings::station(&crate::app().settings.lock().unwrap());
+        let settings = crate::app().settings.lock().unwrap().station;
         if !settings.history {
             return;
         }
@@ -1369,7 +1390,7 @@ impl Station {
     fn show(&self) {
         // (What a device nearby may send it, as it has room now.)
         crate::nearby::room(self.keep.room_offered());
-        let settings = crate::settings::station(&crate::app().settings.lock().unwrap());
+        let settings = crate::app().settings.lock().unwrap().station;
         // (What no longer holds things together, gone or holding one, unfolded no more: holding more again, as it was.)
         let items = &self.keep.shelf.items;
         let mut unfolded = self.unfolded.clone();
@@ -1393,7 +1414,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let keep = Keep::open(Folder::at(dir.join("kept")), shelf::Rules::default(), false);
         let (_, asks) = std::sync::mpsc::channel();
-        let mut station = super::Station { keep, begun: true, window: Default::default(), asks, listening: false, taken: 0, ours: 0, tries: 0, over: false, apps_over: false, folders_over: false, copied: None, catchers: Default::default(), dragging: None, receiving: None, arrived: None, sending: Default::default(), used: Vec::new(), unfolded: Vec::new(), unfolded_files: Vec::new(), tags_made: 0 };
+        let mut station = super::Station { keep, begun: true, taken_in: Default::default(), window: Default::default(), asks, listening: false, taken: 0, ours: 0, tries: 0, over: false, apps_over: false, folders_over: false, copied: None, catchers: Default::default(), dragging: None, receiving: None, arrived: None, sending: Default::default(), used: Vec::new(), unfolded: Vec::new(), unfolded_files: Vec::new(), tags_made: 0 };
         let come = |station: &mut super::Station, name: &str, now: u64| {
             let path = dir.join(name);
             std::fs::write(&path, name).unwrap();
@@ -1426,7 +1447,7 @@ mod tests {
             id
         });
         let (_, asks) = std::sync::mpsc::channel();
-        let mut station = super::Station { keep, begun: true, window: Default::default(), asks, listening: false, taken: 0, ours: 0, tries: 0, over: false, apps_over: false, folders_over: false, copied: None, catchers: Default::default(), dragging: None, receiving: None, arrived: None, sending: Default::default(), used: Vec::new(), unfolded: Vec::new(), unfolded_files: Vec::new(), tags_made: 0 };
+        let mut station = super::Station { keep, begun: true, taken_in: Default::default(), window: Default::default(), asks, listening: false, taken: 0, ours: 0, tries: 0, over: false, apps_over: false, folders_over: false, copied: None, catchers: Default::default(), dragging: None, receiving: None, arrived: None, sending: Default::default(), used: Vec::new(), unfolded: Vec::new(), unfolded_files: Vec::new(), tags_made: 0 };
         let order = |station: &super::Station| shelf::listed(&station.keep.shelf.items, true, shelf::Filter::Pinned, false).rest.iter().map(|item| item.id).collect::<Vec<_>>();
         let was = order(&station);
         assert_eq!(was, [b, a]);

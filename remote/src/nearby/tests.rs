@@ -1083,6 +1083,41 @@ fn a_receipt_cut_short_takes_no_file_with_it() {
     }
 }
 
+/// What was written down of a sending as it came, broken by a power cut under a version that did not see it onto the disk:
+/// what it names still is given its receipt, and what it may have named stays in the inbox. A receipt written already stands
+/// as it is, its files by their places in it, though the station has the first of them.
+#[test]
+fn a_broken_record_and_a_receipt_written_already_lose_no_file() {
+    let both = both("broken-record", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+    let (session, upload) = three_offered(&both);
+    for file in ["a", "b"] {
+        assert_eq!(without_certificate(&both, &upload(file), b"hello").0, 200);
+    }
+    let so_far = both.receiver.receipts.join(format!("{session}.coming"));
+    let written = std::fs::read(&so_far).unwrap();
+    let mut broken = written.clone();
+    let last = broken.iter().rposition(|byte| *byte == b'\n').unwrap();
+    broken[last + 1..].fill(0);
+    std::fs::write(&so_far, &broken).unwrap();
+    let there = in_the_inbox(&both);
+    let _again = started_again(&both);
+    assert_eq!((in_the_inbox(&both), receipts(&both)[0].files.len(), so_far.exists()), (there.clone(), 1, false));
+    let _again = started_again(&both);
+    assert_eq!(in_the_inbox(&both), there, "the next start too");
+
+    // (Both written: the receipt whole, what was written down as they came not taken away after it, the first file moved.)
+    std::fs::write(&so_far, &written).unwrap();
+    std::fs::remove_file(both.receiver.receipts.join(format!("{session}.json"))).unwrap();
+    let _again = started_again(&both);
+    let whole = receipts(&both).remove(0);
+    assert_eq!(whole.files.len(), 2);
+    std::fs::write(&so_far, &written).unwrap();
+    std::fs::remove_file(both.receiver.inbox().join(&whole.files[0].file)).unwrap();
+    let _again = started_again(&both);
+    let now = receipts(&both).remove(0);
+    assert_eq!((now.files.len(), &now.files[1].file, so_far.exists()), (2, &whole.files[1].file, false));
+}
+
 /// A file its sender named as one half fetched (`film.part`) is a file as any other: come whole, it is there after the
 /// helper starts again, and what a helper that ended was writing is not.
 #[test]
