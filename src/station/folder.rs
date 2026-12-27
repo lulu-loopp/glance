@@ -39,17 +39,22 @@ impl Folder {
         Folder { dir, held: HashMap::new(), doomed: HashSet::new() }
     }
 
-    /// The shelf as it was last saved: none saved, an empty one; one that cannot be read, put aside (as
-    /// `station.json.unread`, not written over) and an empty one.
-    pub fn load(&self) -> Shelf {
+    /// The shelf as it was last saved: none saved, an empty one. One that is no shelf is put aside first (as
+    /// `station.json.unread`, not written over), and an empty one taken in its place. An error where what is there cannot
+    /// be read now, or not be put aside (another program holds it): what it holds is not known, and is not to be written
+    /// over.
+    pub fn load(&self) -> std::io::Result<Shelf> {
         let path = self.dir.join(SHELF);
-        let Ok(bytes) = std::fs::read(&path) else { return Shelf::default() };
+        let bytes = match std::fs::read(&path) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Shelf::default()),
+            read => read?,
+        };
         match serde_json::from_slice(&bytes) {
-            Ok(shelf) => shelf,
+            Ok(shelf) => Ok(shelf),
             Err(error) => {
+                std::fs::rename(&path, self.dir.join(format!("{SHELF}.unread")))?;
                 crate::journal::note(format!("station: its shelf could not be read ({error}); put aside"));
-                let _ = std::fs::rename(&path, self.dir.join(format!("{SHELF}.unread")));
-                Shelf::default()
+                Ok(Shelf::default())
             }
         }
     }
@@ -439,14 +444,14 @@ mod tests {
     #[test]
     fn the_shelf_is_saved_and_read_back() {
         let folder = folder("saved");
-        assert_eq!(folder.load(), Shelf::default());
+        assert_eq!(folder.load().unwrap(), Shelf::default());
         let mut shelf = Shelf::default();
         shelf.put(What::Text { text: "你好".into() }, 5, true, true, 0);
         folder.save(&shelf).unwrap();
-        assert_eq!(folder.load(), shelf);
+        assert_eq!(folder.load().unwrap(), shelf);
         // One that cannot be read: put aside, not written over.
         std::fs::write(folder.dir.join(SHELF), b"{ not").unwrap();
-        assert_eq!(folder.load(), Shelf::default());
+        assert_eq!(folder.load().unwrap(), Shelf::default());
         assert!(folder.dir.join("station.json.unread").exists());
     }
 

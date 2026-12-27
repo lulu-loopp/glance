@@ -4,6 +4,7 @@
 use super::clipboard::Content;
 use super::folder::Folder;
 use super::shelf::{Arrived, Entry, Full, Item, Rules, Shelf, What};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 /// The longest text kept on the shelf itself (UTF-8 bytes); longer, it is kept as a file of the station's own (the
@@ -22,6 +23,8 @@ pub enum Refused {
     Full,
     /// What it keeps of it could not be written (its disk full, a file to be copied in use or gone).
     Unwritten,
+    /// What it holds already could not be read yet (another program holds its list): nothing is put on it till it is.
+    Unread,
 }
 
 impl From<Full> for Refused {
@@ -41,17 +44,45 @@ pub struct Keep {
     pub nearby_folder: Option<PathBuf>,
     /// Why what was last given could not be taken, where it could not.
     pub refused: Option<Refused>,
+    /// The shelf as it was last saved could not be read yet (see `read`): `shelf` is none, and nothing is saved over it.
+    unread: bool,
+    /// The kept files of what was taken off the shelf, each to go once the shelf is saved without it.
+    gone: Vec<String>,
+    /// The files written for what is being taken now (see `all_or_none`).
+    written: Vec<String>,
 }
 
 impl Keep {
-    /// The station as it was last saved in `folder`.
+    /// The station as it was last saved in `folder` (where that can be read now: see `read`).
     pub fn open(folder: Folder, rules: Rules, always_copy: bool) -> Keep {
-        Keep { shelf: folder.load(), folder, rules, always_copy, nearby_folder: None, refused: None }
+        let mut keep = Keep { shelf: Shelf::default(), folder, rules, always_copy, nearby_folder: None, refused: None, unread: true, gone: Vec::new(), written: Vec::new() };
+        keep.read();
+        keep
+    }
+
+    /// Whether the shelf as it was last saved is read: read now where it could not be before (another program held it).
+    /// Till it is, nothing is on the station, nothing is taken onto it, and nothing is saved.
+    pub fn read(&mut self) -> bool {
+        if self.unread {
+            match self.folder.load() {
+                Ok(shelf) => (self.shelf, self.unread, self.refused) = (shelf, false, None),
+                Err(error) => {
+                    if self.refused != Some(Refused::Unread) {
+                        crate::journal::note(format!("station: its shelf cannot be read now, and is left as it is ({error})"));
+                    }
+                    self.refused = Some(Refused::Unread);
+                }
+            }
+        }
+        !self.unread
     }
 
     /// Takes `content` onto the shelf at `now_ms` (`copied`: as it was copied, into Recently copied; `stays_here`: see
     /// `shelf::Item::stays_here`): its number; why not, where what it keeps of it has no room or cannot be written.
     pub fn take(&mut self, content: Content, copied: bool, stays_here: bool, now_ms: u64) -> Result<u64, Refused> {
+        if !self.read() {
+            return Err(Refused::Unread);
+        }
         // Copied again as it was before: the one before goes (the latest stands for both), but one pinned or tagged,
         // which stays as it is, the newest now.
         let again: Vec<u64> = self.shelf.items.iter().filter(|item| copied && item.copied && self.is_of(item, &content)).map(|item| item.id).collect();
@@ -61,26 +92,34 @@ impl Keep {
             self.save();
             return Ok(id);
         }
-        let made = self.made(content);
-        let (what, own_bytes) = match made {
-            Ok(made) => made,
-            Err(refused) => {
-                self.refused = Some(refused);
-                return Err(refused);
+        self.all_or_none(|keep| {
+            let (what, own_bytes) = keep.made(content)?;
+            for id in again {
+                keep.take_off(id);
             }
-        };
-        self.refused = None;
-        for id in again {
-            self.remove(id);
-        }
-        let id = self.shelf.put(what, now_ms, copied, stays_here, own_bytes);
-        if copied {
-            for id in self.shelf.past(COPIED_MOST, |item| item.copied) {
-                self.remove(id);
+            let id = keep.shelf.put(what, now_ms, copied, stays_here, own_bytes);
+            if copied {
+                for id in keep.shelf.past(COPIED_MOST, |item| item.copied) {
+                    keep.take_off(id);
+                }
             }
+            Ok(id)
+        })
+    }
+
+    /// What `take` puts on the shelf there and saved. Where it cannot be, or the shelf cannot be saved with it, the shelf
+    /// is as it was, what went to make room for it with its files, and what was written for it is gone again.
+    fn all_or_none<T>(&mut self, take: impl FnOnce(&mut Keep) -> Result<T, Refused>) -> Result<T, Refused> {
+        let (was, gone) = (self.shelf.clone(), self.gone.len());
+        let taken = take(self).and_then(|taken| if self.save() { Ok(taken) } else { Err(Refused::Unwritten) });
+        let written = std::mem::take(&mut self.written);
+        if taken.is_err() {
+            self.shelf = was;
+            self.gone.truncate(gone);
+            self.folder.remove(written.iter().map(String::as_str));
         }
-        self.save();
-        Ok(id)
+        self.refused = taken.as_ref().err().copied();
+        taken
     }
 
     /// Whether `item` is what `content` is made into (see `made`): the same words, picture, file or files, what it keeps
@@ -139,11 +178,11 @@ impl Keep {
                 let mut kept = Vec::new();
                 for (path, file) in paths.iter().zip(&files) {
                     match file.map(|_| self.folder.keep_file(path)) {
-                        Some(Ok(name)) => kept.push(name),
-                        Some(Err(_)) => {
-                            self.folder.remove(kept.iter().map(String::as_str).filter(|name| !name.is_empty()));
-                            return Err(Refused::Unwritten);
+                        Some(Ok(name)) => {
+                            self.written.push(name.clone());
+                            kept.push(name);
                         }
+                        Some(Err(_)) => return Err(Refused::Unwritten),
                         None => kept.push(String::new()),
                     }
                 }
@@ -160,16 +199,25 @@ impl Keep {
     /// with what came from that device last where it may be (`joins`), else on their own (what was fetched from a
     /// paired PC: see `pcs::seek`).
     pub fn arrived(&mut self, session: &str, files: &[(PathBuf, String, u64)], from: super::shelf::Device, now_ms: u64, joins: bool) -> Result<Vec<(super::shelf::Arrived, u64)>, Refused> {
-        let made = (|| {
-            self.room_for(files.iter().map(|(_, _, size)| size).sum())?;
-            let mut arrived = Vec::new();
+        if !self.read() {
+            return Err(Refused::Unread);
+        }
+        let (arrived, id) = self.all_or_none(|keep| {
+            let names = files.iter().enumerate().map(|(index, (_, name, _))| {
+                let extension = Path::new(name).extension().and_then(|extension| extension.to_str()).unwrap_or_default();
+                Folder::arrived_name(session, index, extension)
+            });
+            // (Those on the shelf already, their receipt given again though it was taken in: not put on it twice, nor room
+            // made for them.)
+            let on_it: HashSet<String> = keep.shelf.items.iter().flat_map(|item| item.what.own_files()).map(str::to_string).collect();
+            let files: Vec<_> = files.iter().zip(names).collect();
+            keep.room_for(files.iter().filter(|(_, file)| !on_it.contains(file)).map(|((_, _, size), _)| size).sum())?;
+            let (mut arrived, mut put) = (Vec::new(), Vec::new());
             let mut own_bytes = 0;
-            for (index, (source, name, _)) in files.iter().enumerate() {
-                let extension = std::path::Path::new(name).extension().and_then(|extension| extension.to_str()).unwrap_or_default();
-                let file = Folder::arrived_name(session, index, extension);
-                let size = match std::fs::metadata(self.folder.path(&file)) {
+            for ((source, name, _), file) in files {
+                let size = match std::fs::metadata(keep.folder.path(&file)) {
                     Ok(moved) => moved.len(),
-                    Err(_) => match self.folder.adopt(source, &file) {
+                    Err(_) => match keep.folder.adopt(source, &file) {
                         Ok(size) => size,
                         Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                         Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
@@ -179,22 +227,17 @@ impl Keep {
                         Err(_) => return Err(Refused::Unwritten),
                     },
                 };
-                own_bytes += size;
-                arrived.push((super::shelf::Arrived { file, name: name.clone() }, size));
+                let one = Arrived { file, name: name.clone() };
+                if !on_it.contains(&one.file) {
+                    own_bytes += size;
+                    put.push(one.clone());
+                }
+                arrived.push((one, size));
             }
-            Ok((arrived, own_bytes))
-        })();
-        let (arrived, own_bytes) = match made {
-            Ok(made) => made,
-            Err(refused) => {
-                self.refused = Some(refused);
-                return Err(refused);
-            }
-        };
-        self.refused = None;
-        if !arrived.is_empty() {
-            let id = self.shelf.arrived(arrived.iter().map(|(arrived, _)| arrived.clone()).collect(), from, now_ms, own_bytes, joins);
-            self.save();
+            let id = (!put.is_empty()).then(|| keep.shelf.arrived(put, from, now_ms, own_bytes, joins));
+            Ok((arrived, id))
+        })?;
+        if let Some(id) = id {
             // (The folders sent made as they are given out now: their tile shows them as folders.)
             if let Some(What::Came { files }) = self.shelf.get(id).map(|item| &item.what) {
                 if self.given(files).is_none() {
@@ -213,6 +256,9 @@ impl Keep {
     /// is left out (see `folder::adopt_to`). One that cannot be moved now leaves the rest where they are, to be taken
     /// again: those moved before it put on the shelf all the same.
     pub fn arrived_into(&mut self, dir: &Path, files: &[(PathBuf, String, u64)], from: super::shelf::Device, now_ms: u64) -> Result<Vec<(PathBuf, u64)>, Refused> {
+        if !self.read() {
+            return Err(Refused::Unread);
+        }
         let mut folders: Vec<(String, PathBuf)> = Vec::new();
         let mut taken = Vec::new();
         let mut shelved = Vec::new();
@@ -329,56 +375,54 @@ impl Keep {
     /// given are (a link, text, or text too long for the shelf saved as words), from that device: their numbers. All or
     /// none (what was kept of those made before one that cannot be, removed).
     pub fn words_arrived(&mut self, words: &[String], from: &super::shelf::Device, now_ms: u64) -> Result<Vec<u64>, Refused> {
-        let mut made = Vec::new();
-        for one in words {
-            match self.made(Content::Text(one.clone())) {
-                Ok(what) => made.push(what),
-                Err(refused) => {
-                    for (what, _) in &made {
-                        self.folder.remove(what.own_files());
-                    }
-                    self.refused = Some(refused);
-                    return Err(refused);
-                }
+        if !self.read() {
+            return Err(Refused::Unread);
+        }
+        self.all_or_none(|keep| {
+            let mut ids = Vec::new();
+            for one in words {
+                let (what, own_bytes) = keep.made(Content::Text(one.clone()))?;
+                ids.push(keep.shelf.put(what, now_ms, false, false, own_bytes));
+                keep.shelf.items.last_mut().expect("just put").from = Some(from.clone());
             }
-        }
-        self.refused = None;
-        let ids: Vec<u64> = made
-            .into_iter()
-            .map(|(what, own_bytes)| {
-                let id = self.shelf.put(what, now_ms, false, false, own_bytes);
-                self.shelf.items.last_mut().expect("just put").from = Some(from.clone());
-                id
-            })
-            .collect();
-        if !ids.is_empty() {
-            self.save();
-        }
-        Ok(ids)
+            Ok(ids)
+        })
     }
 
     /// `bytes` kept as a file of its own of the kind `extension` says (`untrusted`: marked as from the Internet), room
     /// made for them: its name.
     fn kept(&mut self, bytes: &[u8], extension: &str, untrusted: bool) -> Result<String, Refused> {
         self.room_for(bytes.len() as u64)?;
-        self.folder.keep(bytes, extension, untrusted).map_err(|_| Refused::Unwritten)
+        let name = self.folder.keep(bytes, extension, untrusted).map_err(|_| Refused::Unwritten)?;
+        self.written.push(name.clone());
+        Ok(name)
     }
 
-    /// Room for `bytes` more of its own (see `Shelf::room_for`), what went for it removed.
+    /// Room for `bytes` more of its own (see `Shelf::room_for`), what went for it taken off (its files there till the shelf
+    /// is saved: see `gone`).
     fn room_for(&mut self, bytes: u64) -> Result<(), Full> {
-        let gone = self.shelf.room_for(bytes, self.rules)?;
-        for item in &gone {
-            self.folder.remove(item.what.own_files());
-        }
+        let items = self.shelf.room_for(bytes, self.rules)?;
+        self.go(&items);
         Ok(())
     }
 
     /// Takes `id` off the shelf, and what it kept of it.
     pub fn remove(&mut self, id: u64) {
-        if let Some(item) = self.shelf.take(id) {
-            self.folder.remove(item.what.own_files());
+        if self.take_off(id) {
             self.save();
         }
+    }
+
+    /// `id` taken off the shelf, to be saved so. Whether it was on it.
+    fn take_off(&mut self, id: u64) -> bool {
+        let item = self.shelf.take(id);
+        self.go(item.as_slice());
+        item.is_some()
+    }
+
+    /// The files of `items`, taken off the shelf, to go once it is saved.
+    fn go(&mut self, items: &[Item]) {
+        self.gone.extend(items.iter().flat_map(|item| item.what.own_files()).filter(|name| !name.is_empty()).map(str::to_string));
     }
 
     /// All that does not stay taken off: of what was put on it, or (`copied`) of what was copied lately.
@@ -395,7 +439,7 @@ impl Keep {
 
     /// The things that hold one of `files` (sent from devices nearby, kept here and listed among the files come lately,
     /// pinned or tagged there) held at `now_ms` for it, and no others (see `shelf::Item::held`).
-    pub fn hold(&mut self, files: &std::collections::HashSet<PathBuf>, now_ms: u64) {
+    pub fn hold(&mut self, files: &HashSet<PathBuf>, now_ms: u64) {
         let holding: Vec<u64> = self
             .shelf
             .items
@@ -494,10 +538,11 @@ impl Keep {
 
     /// Takes off what has stayed its days (see `Rules::keep_days`).
     pub fn expire(&mut self, now_ms: u64) {
-        let gone = self.shelf.expire(self.rules, now_ms);
-        for item in &gone {
-            self.folder.remove(item.what.own_files());
+        if !self.read() {
+            return;
         }
+        let gone = self.shelf.expire(self.rules, now_ms);
+        self.go(&gone);
         if !gone.is_empty() {
             self.save();
         }
@@ -517,10 +562,20 @@ impl Keep {
         })
     }
 
-    fn save(&self) {
+    /// Saves the shelf, and then has the files go that nothing on it keeps any more: never before, else what is on it as
+    /// it was last saved would be there without them. Whether it was saved.
+    fn save(&mut self) -> bool {
+        if self.unread {
+            return false;
+        }
         if let Err(error) = self.folder.save(&self.shelf) {
             crate::journal::note(format!("station: its shelf not saved ({error})"));
+            return false;
         }
+        let gone = std::mem::take(&mut self.gone);
+        let kept: HashSet<&str> = self.shelf.items.iter().flat_map(|item| item.what.own_files()).collect();
+        self.folder.remove(gone.iter().map(String::as_str).filter(|name| !kept.contains(name)));
+        true
     }
 }
 
@@ -537,6 +592,96 @@ mod tests {
         let dir = crate::settings::local_dir().join(format!("keep-{test}"));
         let _ = std::fs::remove_dir_all(&dir);
         Keep::open(Folder::at(dir), rules, false)
+    }
+
+    /// A shelf that cannot be read as the station starts (another program holds it) is not taken for an empty one:
+    /// nothing is taken nor written over it till it is read, and then all of it is there.
+    #[test]
+    fn a_shelf_that_cannot_be_read_now_is_not_written_over() {
+        let dir = crate::settings::local_dir().join("keep-unread");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut keep = Keep::open(Folder::at(dir.clone()), Rules::default(), false);
+        let id = keep.take(Content::Text("kept".into()), false, false, 1).unwrap();
+        // (Something there that no system reads as a file stands for one held: it is there, and is not to be read.)
+        let (shelf, aside) = (dir.join("station.json"), dir.join("aside"));
+        std::fs::rename(&shelf, &aside).unwrap();
+        std::fs::create_dir(&shelf).unwrap();
+        let mut again = Keep::open(Folder::at(dir), Rules::default(), false);
+        assert_eq!((again.read(), again.refused), (false, Some(Refused::Unread)));
+        assert_eq!(again.take(Content::Text("new".into()), true, false, 2), Err(Refused::Unread));
+        let device = super::super::shelf::Device { alias: "Fold".into(), fingerprint: "f".into(), kind: None };
+        assert_eq!(again.words_arrived(&["sent".into()], &device, 2), Err(Refused::Unread));
+        again.expire(2);
+        again.tags(|shelf| assert!(shelf.new_tag("lost").is_some()));
+        std::fs::remove_dir(&shelf).unwrap();
+        std::fs::rename(&aside, &shelf).unwrap();
+        assert!(again.read() && again.refused.is_none());
+        assert_eq!(again.shelf, keep.shelf);
+        again.take(Content::Text("new".into()), true, false, 3).unwrap();
+        assert!(again.folder.load().unwrap().get(id).is_some());
+    }
+
+    /// `path` held by another program: nobody else opens it till this goes.
+    fn held(path: &Path) -> std::fs::File {
+        use std::os::windows::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).share_mode(0).open(path).unwrap()
+    }
+
+    /// A shelf another program holds as Glance starts is there after, with what was put on it since.
+    #[test]
+    fn a_shelf_held_as_glance_starts_is_not_written_over() {
+        let dir = crate::settings::local_dir().join("keep-held-1");
+        let _ = std::fs::remove_dir_all(&dir);
+        let id = Keep::open(Folder::at(dir.clone()), Rules::default(), false).take(Content::Text("kept".into()), false, false, 1).unwrap();
+        let other = held(&dir.join("station.json"));
+        let mut again = Keep::open(Folder::at(dir.clone()), Rules::default(), false);
+        drop(other);
+        let _ = again.take(Content::Text("new".into()), true, false, 2);
+        assert!(Folder::at(dir).load().unwrap().get(id).is_some_and(|item| item.what == What::Text { text: "kept".into() }), "what was on the station is lost");
+    }
+
+    /// Room is made for what is new by what is old only once the new is in.
+    #[test]
+    fn what_goes_to_make_room_stays_where_the_new_cannot_be_copied() {
+        let dir = crate::settings::local_dir().join("keep-held-2");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("from")).unwrap();
+        let [old, big] = [("old", 6), ("big", 4)].map(|(name, long)| {
+            let path = dir.join("from").join(name);
+            std::fs::write(&path, vec![b'x'; long]).unwrap();
+            path
+        });
+        let mut keep = Keep::open(Folder::at(dir.join("kept")), Rules { most_bytes: 8, ..Rules::default() }, true);
+        let id = keep.take(Content::Files(vec![old]), false, false, 1).unwrap();
+        let Some(What::Files { kept, .. }) = keep.shelf.get(id).map(|item| item.what.clone()) else { panic!() };
+        let copy = keep.folder.path(&kept[0]);
+        assert!(copy.exists());
+        let other = held(&big);
+        assert_eq!(keep.take(Content::Files(vec![big]), false, false, 2), Err(Refused::Unwritten));
+        drop(other);
+        assert!(copy.exists() && keep.shelf.get(id).is_some(), "the old copy went for one that was not made");
+    }
+
+    /// What came is said to be taken in only once the shelf is saved with it, and is not on it twice as it is given again.
+    #[test]
+    fn what_came_is_not_said_taken_where_the_shelf_is_not_saved() {
+        let dir = crate::settings::local_dir().join("keep-held-4");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut keep = Keep::open(Folder::at(dir.clone()), Rules::default(), false);
+        keep.take(Content::Text("mine".into()), false, false, 1).unwrap();
+        let sent = [(dir.join("sent"), "a.jpg".to_string(), 3)];
+        std::fs::write(&sent[0].0, "jpg").unwrap();
+        let from = super::super::shelf::Device { alias: "Fold".into(), fingerprint: "f".into(), kind: None };
+        let other = held(&dir.join("station.json"));
+        let words = keep.words_arrived(&["sent".into()], &from, 2).is_ok();
+        let files = keep.arrived("s", &sent, from.clone(), 2, true).is_ok();
+        drop(other);
+        let saved = Folder::at(dir).load().unwrap().items.len();
+        assert_eq!((words, files), (false, false), "said to be taken in (their receipts go), {saved} saved");
+        for now in [3, 4] {
+            assert_eq!(keep.arrived("s", &sent, from.clone(), now, true).unwrap().len(), 1);
+        }
+        assert_eq!(keep.shelf.items.len(), 2);
     }
 
     /// What was sent together, split, is each a thing of its own in the order it came, keeping its own files and the

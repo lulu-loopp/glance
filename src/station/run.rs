@@ -269,6 +269,9 @@ const AGAIN: usize = 1;
 const EXPIRE: usize = 2;
 const WATCH: usize = 3;
 const USED: usize = 4;
+/// Its list, held by another program as it started, read again (see `Keep::read`).
+const UNREAD: usize = 5;
+const UNREAD_AFTER_MS: u32 = 1000;
 /// How often it looks whether something is dragged (see `catch`, ms).
 const WATCH_EVERY_MS: u32 = 100;
 /// How long the clipboard stays as it is before it is read: a program copying often empties it, lets it go, and opens
@@ -707,6 +710,8 @@ fn show_in_explorer(paths: &[std::path::PathBuf]) {
 
 /// The station on its thread.
 struct Station {
+    /// What it holds is read, and told (see `read`).
+    begun: bool,
     keep: Keep,
     window: HWND,
     asks: Receiver<Ask>,
@@ -763,13 +768,14 @@ fn run(asks: Receiver<Ask>) {
         let _ = std::fs::remove_dir_all(super::send::folder());
         let mut keep = Keep::open(Folder::own(), settings.rules(), settings.always_copy);
         keep.nearby_folder = crate::app().settings.lock().unwrap().nearby_folder.clone();
-        keep.expire(super::now_ms());
-        STATION.with_borrow_mut(|station| *station = Some(Station { keep, window, asks, listening: false, taken: 0, ours: 0, tries: 0, over: false, apps_over: false, folders_over: false, copied: None, catchers: Default::default(), dragging: None, receiving: None, arrived: None, sending: Default::default(), used: Vec::new(), unfolded: Vec::new(), unfolded_files: Vec::new(), tags_made: 0 }));
+        STATION.with_borrow_mut(|station| *station = Some(Station { keep, begun: false, window, asks, listening: false, taken: 0, ours: 0, tries: 0, over: false, apps_over: false, folders_over: false, copied: None, catchers: Default::default(), dragging: None, receiving: None, arrived: None, sending: Default::default(), used: Vec::new(), unfolded: Vec::new(), unfolded_files: Vec::new(), tags_made: 0 }));
         WINDOW.store(window.0 as isize, Ordering::Release);
         let _ = SetTimer(Some(window), EXPIRE, EXPIRE_EVERY_MS, None);
         let _ = SetTimer(Some(window), WATCH, WATCH_EVERY_MS, None);
         with_station(|station| {
-            super::recent::tags_are(&station.keep.shelf.tags);
+            if !station.read() {
+                let _ = SetTimer(Some(window), UNREAD, UNREAD_AFTER_MS, None);
+            }
             station.follow_settings();
             station.answer();
         });
@@ -872,6 +878,14 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
                     station.list_used();
                     station.show();
                 }
+                _ if wparam.0 == UNREAD => {
+                    if station.read() {
+                        let _ = unsafe { KillTimer(Some(window), UNREAD) };
+                        // (What came meanwhile was left where it was.)
+                        station.arrivals();
+                        station.show();
+                    }
+                }
                 _ => {
                     station.keep.expire(super::now_ms());
                     station.show();
@@ -888,9 +902,26 @@ unsafe extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, 
 }
 
 impl Station {
+    /// Whether what it holds is read (see `Keep::read`: tried again here where it was not). Once it is, the tags there are
+    /// are told, and what holds a file that stays among those come lately is held: called as the station starts, and again
+    /// in a moment till it is read.
+    fn read(&mut self) -> bool {
+        if !self.begun && self.keep.read() {
+            self.begun = true;
+            self.keep.expire(super::now_ms());
+            super::recent::tags_are(&self.keep.shelf.tags);
+            self.hold();
+        }
+        self.begun
+    }
+
     /// Does what it was asked, in turn.
     fn answer(&mut self) {
         while let Ok(ask) = self.asks.try_recv() {
+            // (With what it holds not read yet, its tags are not known: none is made, or said to be gone.)
+            if !self.read() && matches!(ask, Ask::NewTag(..) | Ask::RenameNewTag(..) | Ask::RemoveTag(..)) {
+                continue;
+            }
             match ask {
                 Ask::Paste => match clipboard::read(self.window, Why::Pasted) {
                     Ok(Some(copied)) => {
@@ -1240,6 +1271,7 @@ impl Station {
         for name in &held {
             self.keep.folder.hold(name);
         }
+        self.keep.shelf.given_out(id);
         Some(Leaving { id: Some((id, None)), content, stays_here: item.stays_here, held })
     }
 
@@ -1345,6 +1377,34 @@ impl Station {
 
 #[cfg(test)]
 mod tests {
+    /// What a device sends while what it sent just before is dragged off the station is a thing of its own, and stays.
+    #[test]
+    fn what_comes_while_a_thing_is_dragged_off_does_not_go_with_it() {
+        use crate::station::{folder::Folder, keep::Keep, shelf};
+        let dir = crate::settings::local_dir().join("station-dragged");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let keep = Keep::open(Folder::at(dir.join("kept")), shelf::Rules::default(), false);
+        let (_, asks) = std::sync::mpsc::channel();
+        let mut station = super::Station { keep, begun: true, window: Default::default(), asks, listening: false, taken: 0, ours: 0, tries: 0, over: false, apps_over: false, folders_over: false, copied: None, catchers: Default::default(), dragging: None, receiving: None, arrived: None, sending: Default::default(), used: Vec::new(), unfolded: Vec::new(), unfolded_files: Vec::new(), tags_made: 0 };
+        let come = |station: &mut super::Station, name: &str, now: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, name).unwrap();
+            let from = shelf::Device { alias: "Fold".into(), fingerprint: "f".into(), kind: None };
+            let taken = station.keep.arrived(name, &[(path, name.to_string(), 1)], from, now, true).unwrap();
+            station.keep.folder.path(&taken[0].0.file)
+        };
+        come(&mut station, "a", 1);
+        let dragged = station.keep.shelf.items.last().unwrap().id;
+        let leaving = station.leaving(super::Given::Item(dragged)).unwrap();
+        let meanwhile = come(&mut station, "b", 2);
+        for name in &leaving.held {
+            station.keep.folder.let_go(name);
+        }
+        station.keep.remove(dragged);
+        assert!(meanwhile.exists(), "what came meanwhile went with what was dragged off");
+    }
+
     /// What is pinned, put on the clipboard from the station, stands where it is till the time for a double click on it
     /// is past (its second press is on it still), and is the first then.
     #[test]
@@ -1359,7 +1419,7 @@ mod tests {
             id
         });
         let (_, asks) = std::sync::mpsc::channel();
-        let mut station = super::Station { keep, window: Default::default(), asks, listening: false, taken: 0, ours: 0, tries: 0, over: false, apps_over: false, folders_over: false, copied: None, catchers: Default::default(), dragging: None, receiving: None, arrived: None, sending: Default::default(), used: Vec::new(), unfolded: Vec::new(), unfolded_files: Vec::new(), tags_made: 0 };
+        let mut station = super::Station { keep, begun: true, window: Default::default(), asks, listening: false, taken: 0, ours: 0, tries: 0, over: false, apps_over: false, folders_over: false, copied: None, catchers: Default::default(), dragging: None, receiving: None, arrived: None, sending: Default::default(), used: Vec::new(), unfolded: Vec::new(), unfolded_files: Vec::new(), tags_made: 0 };
         let order = |station: &super::Station| shelf::listed(&station.keep.shelf.items, true, shelf::Filter::Pinned, false).rest.iter().map(|item| item.id).collect::<Vec<_>>();
         let was = order(&station);
         assert_eq!(was, [b, a]);

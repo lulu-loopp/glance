@@ -53,7 +53,8 @@ pub struct Item {
     /// When it last stopped staying (ms since 1970, 0: it never has): its days counted from then.
     #[serde(default, skip_serializing_if = "never")]
     pub freed_ms: u64,
-    /// Nothing that comes later joins it (what was fetched from a paired PC: see `came`).
+    /// Nothing that comes later joins it (what was fetched from a paired PC, and what was given out: see `came`,
+    /// `given_out`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub alone: bool,
 }
@@ -595,6 +596,14 @@ impl Shelf {
                 item.alone = !joins;
                 id
             }
+        }
+    }
+
+    /// The thing `id` given out as it is now (dragged off, sent): nothing that comes meanwhile joins it, else it would be
+    /// taken off with it once what was given is taken, and never have been given.
+    pub fn given_out(&mut self, id: u64) {
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == id) {
+            item.alone = true;
         }
     }
 

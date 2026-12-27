@@ -3560,6 +3560,7 @@ fn station_lane(full: bool, tab: Tab, lang: Lang) -> Vec<Block> {
         Some(match refused {
             Refused::Full => lang.pick("空间已满：请取消一些内容的固定和标签，或在设置中调大上限", "Full. Unpin or untag some items, or raise the limit in Settings"),
             Refused::Unwritten => lang.pick("未能保存副本：请检查磁盘空间，并确认文件未被其他程序占用", "Couldn't keep a copy. Check free disk space, and that no other program is using the file"),
+            Refused::Unread => lang.pick("无法读取中转站的内容，原有内容仍然保留。请关闭可能占用其文件的程序", "Couldn't read the station's items. They are still kept. Close any program that may be using its files"),
         }.to_string())
     } else {
         None
