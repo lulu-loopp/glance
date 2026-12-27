@@ -19,7 +19,6 @@ use windows::Win32::UI::Input::{
     GetRawInputData, GetRawInputDeviceInfoW, RegisterRawInputDevices, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWHID, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_DEVICENAME, RIDI_PREPARSEDDATA, RID_INPUT, RIM_TYPEKEYBOARD,
     RIM_TYPEMOUSE,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXDRAG, SM_CYDRAG};
 
 /// The kinds of device whose touch wakes the screens: the mouse, the
 /// keyboard, a remote's or a keyboard's media keys, a pen, a touch screen,
@@ -149,6 +148,10 @@ fn says_something(device: HANDLE, hid: &RAWHID) -> bool {
 
 /// How long a mouse says nothing of moving till it has come to rest (ms): what it says after is a movement of its own.
 const AT_REST: u32 = 1000;
+/// How far from where it rested a mouse has to come, either way, to be taken for moved by hand, in the steps it counts by.
+/// Whoever wants the screens on moves it by hundreds without a thought (the owner's by 250 to 4,000 at a time), and one let
+/// be, or nudged as the table is, by a step to a few dozen.
+const BY_HAND: i32 = 50;
 
 /// A mouse's movement since it last came to rest: how far it has come from there, and whether that was ever as far as a
 /// hand moves it. A mouse let be reports a step or two now and then (one did every minute and a half, a single step each
@@ -162,9 +165,8 @@ struct Movement {
 }
 
 impl Movement {
-    /// Takes a step of `mouse` at `now`: whether it is moved by hand, `held_still` being how far Windows lets a mouse move
-    /// that is held still (as it tells a drag from a press).
-    fn step(&mut self, mouse: isize, step: (i32, i32), now: u32, held_still: (i32, i32)) -> bool {
+    /// Takes a step of `mouse` at `now`: whether it is moved by hand.
+    fn step(&mut self, mouse: isize, step: (i32, i32), now: u32) -> bool {
         if step == (0, 0) {
             return false;
         }
@@ -173,7 +175,7 @@ impl Movement {
         }
         self.last = now;
         self.from_rest = (self.from_rest.0.saturating_add(step.0), self.from_rest.1.saturating_add(step.1));
-        self.by_hand |= self.from_rest.0.saturating_abs() > held_still.0 || self.from_rest.1.saturating_abs() > held_still.1;
+        self.by_hand |= self.from_rest.0.saturating_abs() >= BY_HAND || self.from_rest.1.saturating_abs() >= BY_HAND;
         self.by_hand
     }
 }
@@ -222,7 +224,7 @@ impl Heard {
                 // (One that says where it is, not how far it went, as a tablet does, takes no steps.)
                 let moved = |moving: &mut Movement| match mouse.usFlags.0 & MOUSE_MOVE_ABSOLUTE.0 != 0 {
                     true => (mouse.lLastX, mouse.lLastY) != (0, 0),
-                    false => moving.step(handle, (mouse.lLastX, mouse.lLastY), now, unsafe { (GetSystemMetrics(SM_CXDRAG), GetSystemMetrics(SM_CYDRAG)) }),
+                    false => moving.step(handle, (mouse.lLastX, mouse.lLastY), now),
                 };
                 ("a mouse", !from_elsewhere(source, extra) && !of_a_touch(source, extra) && (unsafe { mouse.Anonymous.Anonymous.usButtonFlags } != 0 || moved(&mut self.moving)))
             }
@@ -243,24 +245,26 @@ mod tests {
     /// from where it has left the place it lay at till it rests again.
     #[test]
     fn a_mouse_let_be_is_told_from_one_moved() {
-        let still = (4, 4);
         let mut moving = Movement::default();
         // (As the owner's did: a single step at a time, an empty report after it.)
         for (at, step) in [(1000, (1, 0)), (1007, (0, 0)), (3580, (0, 1)), (101_000, (1, 0)), (201_000, (1, 0)), (301_000, (1, 0)), (401_000, (1, 0)), (501_000, (1, 0))] {
-            assert!(!moving.step(7, step, at, still), "{at}");
+            assert!(!moving.step(7, step, at), "{at}");
         }
         // To and fro about its place: still there.
         for at in 0..200 {
-            assert!(!moving.step(7, (if at % 2 == 0 { 1 } else { -1 }, 0), 600_000 + at * 8, still));
+            assert!(!moving.step(7, (if at % 2 == 0 { 1 } else { -1 }, 0), 600_000 + at * 8));
         }
-        // By hand, one step at a time: from the fifth on, the way back too, till it rests.
-        let said: Vec<bool> = (0..7).map(|at| moving.step(7, (0, if at < 5 { -1 } else { 1 }), 700_000 + at * 200, still)).collect();
+        // Nudged, by a dozen or two at once: still let be.
+        assert!(!moving.step(7, (18, -12), 650_000));
+        assert!(!moving.step(7, (20, 9), 650_008));
+        // By hand, however slowly: from where it has come far enough on, the way back too, till it rests.
+        let said: Vec<bool> = (0..7).map(|at| moving.step(7, (0, if at < 5 { -10 } else { 10 }), 700_000 + at * 200)).collect();
         assert_eq!(said, [false, false, false, false, true, true, true]);
-        assert!(!moving.step(7, (1, 0), 710_000, still));
+        assert!(!moving.step(7, (1, 0), 710_000));
         // Another mouse's steps are its own.
-        assert!(!moving.step(7, (3, 0), 710_100, still));
-        assert!(!moving.step(8, (3, 0), 710_200, still));
-        assert!(moving.step(8, (90, -40), 710_208, still));
+        assert!(!moving.step(7, (30, 0), 710_100));
+        assert!(!moving.step(8, (30, 0), 710_200));
+        assert!(moving.step(8, (90, -40), 710_208));
     }
 
     /// Only input a program made and marked as from elsewhere is so: a device's never, whatever it carries.
