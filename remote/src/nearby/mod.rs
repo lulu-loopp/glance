@@ -1856,10 +1856,10 @@ impl SoFar {
         let mut lines = lines.peekable();
         let Some(mut receipt) = lines.next().and_then(|first| serde_json::from_slice::<Receipt>(first).ok()) else { return (None, false) };
         while let Some(line) = lines.next() {
-            match serde_json::from_slice(line) {
-                Ok(came) => receipt.files.push(came),
-                Err(_) => whole &= lines.peek().is_none(),
-            }
+            // (Where the power went as the next was written, nothing but zeros may follow one that is whole.)
+            let written = line.split(|byte| *byte == 0).next().unwrap_or_default();
+            let read = serde_json::from_slice(written).map(|came| receipt.files.push(came));
+            whole &= lines.peek().is_none() || (read.is_ok() && written.len() == line.len());
         }
         (Some(receipt), whole)
     }

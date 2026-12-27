@@ -76,6 +76,8 @@ impl Local {
 
     /// Its file read again where it changed outside since last read or written here (whether it did).
     pub fn refresh(&mut self) -> bool {
+        // (What a save cut short left could not be put back before: tried again, though the file is what it was.)
+        self.cut_short_put_back();
         let now = match self.folder.read(FILE) {
             Ok((_, stamp)) => Some(stamp),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -98,15 +100,20 @@ impl Local {
         true
     }
 
+    /// What a save of it cut short, by a power cut, left beside its place put back, where it was not yet.
+    fn cut_short_put_back(&mut self) {
+        if self.put_back {
+            return;
+        }
+        let (all, copies) = self.folder.put_back_cut_short();
+        self.put_back = all;
+        self.apart = copies.last().cloned().or(self.apart.take());
+    }
+
     fn read(&mut self) {
         self.problem = None;
         (self.unread, self.held) = (false, false);
-        // (A save of it cut short, by a power cut, left it beside its place.)
-        if !self.put_back {
-            let (all, copies) = self.folder.put_back_cut_short();
-            self.put_back = all;
-            self.apart = copies.last().cloned().or(self.apart.take());
-        }
+        self.cut_short_put_back();
         let (text, stamp) = match self.folder.read(FILE) {
             Ok(read) => read,
             // (Beside its place still, it is not one there never was.)
@@ -149,6 +156,10 @@ impl Local {
             if let Some(problem) = self.problem.clone().filter(|_| self.unread) {
                 return Err(problem);
             }
+        }
+        // (No calendar as it was read last, it may be one since.)
+        if matches!(self.problem, Some(Problem::Unreadable(_))) {
+            self.refresh();
         }
         if let Some(Problem::Unreadable(wrong)) = &self.problem {
             return Err(Problem::Unreadable(wrong.clone()));
@@ -437,6 +448,35 @@ mod tests {
         std::fs::write(dir.join(format!(".{FILE}.00000000000000ab.glance-writing")), "half").unwrap();
         assert_eq!(Local::open(folder()).calendar().components.len(), 1);
         assert!(dir.join(FILE).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// What is there no calendar for a while: nothing is written over it, and what is added is once it is one again. What a save
+    /// cut short left, held as Glance starts, is put back once it can be, the calendar's file as it was.
+    #[test]
+    fn a_calendar_is_taken_up_again_once_it_can_be() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = crate::test_path("calendar-taken-up");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let folder = || Folder { path: dir.clone(), apart: " (conflicted copy)" };
+        let event = |uid: &str| Component { name: "VEVENT".into(), properties: vec![property("UID", uid), property("DTSTART", "20261226T100000")], components: Vec::new() };
+        Local::open(folder()).change(|calendar| calendar.components.push(event("before"))).unwrap();
+        let whole = std::fs::read(dir.join(FILE)).unwrap();
+        std::fs::write(dir.join(FILE), "BEGIN:VCAL").unwrap();
+        let mut local = Local::open(folder());
+        assert!(matches!(local.change(|calendar| calendar.components.push(event("new"))), Err(Problem::Unreadable(_))));
+        std::fs::write(dir.join(FILE), &whole).unwrap();
+        assert!(matches!(local.change(|calendar| calendar.components.push(event("new"))), Ok(Written::Done(_))));
+        assert_eq!(local.calendar().components.len(), 2);
+
+        let left = dir.join(format!(".{FILE}.00000000000000ab.glance-writing"));
+        std::fs::write(&left, &whole).unwrap();
+        let held = std::fs::File::options().read(true).share_mode(0).open(&left).unwrap();
+        let mut local = Local::open(folder());
+        assert!(!local.refresh() && local.apart.is_none());
+        drop(held);
+        assert!(!local.refresh() && local.apart.is_some() && !left.exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -298,6 +298,13 @@ struct Live {
     unread: bool,
     /// Whether its provider was asked what it has since Glance started: till then it is as it was as Glance ran last.
     asked: bool,
+    /// The calendars its provider refused as all were read last, the others as they are now (none: it could not be read since).
+    refused_of: Option<Vec<String>>,
+    /// The changes of an event being moved from here to another's calendar, not sent yet: no longer to be, and kept still, till
+    /// it is kept there (see `moving`).
+    leaving: Vec<Op>,
+    /// Whether it could not be written as last changed: tried again in a while (see `run`).
+    unkept: bool,
     /// The moves settled that were told of, and are kept as not (see `tell_moves`).
     told: Vec<String>,
     shown: HashMap<String, Component>,
@@ -316,7 +323,7 @@ struct Live {
 
 impl Live {
     fn new(account: CalendarAccount, kept: Kept) -> Live {
-        Live { account, kept, unread: false, asked: false, told: Vec::new(), shown: HashMap::new(), access: None, standing: Standing::Reading, refused: None, sending: false, nudged: true, gone: false, revoke: None }
+        Live { account, kept, unread: false, asked: false, refused_of: None, leaving: Vec::new(), unkept: false, told: Vec::new(), shown: HashMap::new(), access: None, standing: Standing::Reading, refused: None, sending: false, nudged: true, gone: false, revoke: None }
     }
 
     /// `account` as it was last kept.
@@ -345,8 +352,18 @@ impl Live {
     }
 
     /// What is kept of it written, unless it was disconnected (its files let go of), or was not read yet: whether it is.
-    fn keep(&self) -> bool {
-        !self.gone && !self.unread && keep(&self.account.key, &self.kept)
+    fn keep(&mut self) -> bool {
+        if self.gone || self.unread {
+            return false;
+        }
+        let is_kept = if self.leaving.is_empty() {
+            keep(&self.account.key, &self.kept)
+        } else {
+            let outbox = self.leaving.iter().chain(&self.kept.outbox).cloned().collect();
+            keep(&self.account.key, &Kept { outbox, ..self.kept.clone() })
+        };
+        self.unkept = !is_kept;
+        is_kept
     }
 
     /// What is wrong with it, said: none where it is well (read, or being read).
@@ -385,11 +402,7 @@ pub fn start(told: impl Fn() + Send + Sync + 'static) {
     let settings = crate::app().settings.lock().unwrap().clone();
     let unmade = disconnected(&settings.calendar_accounts);
     follow_settings(&settings);
-    unmade.into_iter().for_each(|(key, unmade)| {
-        if told_all(unmade) {
-            forget(&key);
-        }
-    });
+    unmade.into_iter().for_each(|(key, unmade)| tell_all(key, unmade));
     // What was not told before Glance ended last.
     let running = ACCOUNTS.lock().unwrap().clone();
     running.iter().for_each(tell_moves);
@@ -398,7 +411,7 @@ pub fn start(told: impl Fn() + Send + Sync + 'static) {
     for id in waits {
         let known = |kept: &Kept| kept.outbox.iter().any(|op| op.ties.iter().any(|tie| tie.id == id)) || kept.settled.iter().any(|one| one.id == id);
         if !running.iter().any(|account| known(&account.live.lock().unwrap().kept)) {
-            running.iter().for_each(|account| released(account, &id, false));
+            running.iter().for_each(|account| _ = released(account, &id, false));
         }
     }
 }
@@ -437,9 +450,26 @@ fn left_of(who: &str, accounts: &[CalendarAccount]) -> Option<String> {
     })
 }
 
-/// Each of `unmade` told of (see `tell`): whether all were, so that what was kept of them may be let go of.
-fn told_all(unmade: Vec<MoveOver>) -> bool {
-    unmade.into_iter().map(tell).fold(true, |all, told| all & told)
+/// Each of `unmade` told of (see `tell`), and what was kept of its account `key` let go of then. One that cannot be now is told
+/// again in a while, or as Glance starts next (see `disconnected`).
+fn tell_all(key: String, mut unmade: Vec<MoveOver>) {
+    let mut told_now = move || {
+        unmade.retain(|one| !tell(one.clone()));
+        let is_told = unmade.is_empty();
+        if is_told {
+            forget(&key);
+        }
+        is_told
+    };
+    if !told_now() {
+        let again = move || {
+            while !told_now() {
+                std::thread::sleep(READ_AGAIN);
+            }
+            told();
+        };
+        let _ = std::thread::Builder::new().name("glance: calendar moves".into()).spawn(again);
+    }
 }
 
 /// The events moved to the account `kept` is of, no longer to be made there for it is let go of (those made or refused
@@ -495,23 +525,21 @@ fn tell(settled: MoveOver) -> bool {
     match from.events {
         Some(events) if !made => store::put_back(&from.calendar, events_in(&events)),
         Some(_) => true,
-        None => {
-            if let Some(account) = account_of(&from.calendar) {
-                released(&account, &id, made);
-            }
-            true
-        }
+        None => account_of(&from.calendar).is_none_or(|account| released(&account, &id, made)),
     }
 }
 
 /// The events of `account` taken away for they were moved by the tie `id` (see `Op::waits`): to be sent now where they
-/// are `made` there, else let go of, the events there again.
-fn released(account: &Arc<Account>, id: &str, made: bool) {
+/// are `made` there, else let go of, the events there again. Whether that is kept (not, where it is not read yet).
+fn released(account: &Arc<Account>, id: &str, made: bool) -> bool {
     let mut live = account.live.lock().unwrap();
+    if live.unread {
+        return false;
+    }
     let kept = &mut live.kept;
     let of = |op: &Op| op.waits.as_deref() == Some(id);
     if !kept.outbox.iter().any(of) {
-        return;
+        return !live.unkept || live.keep();
     }
     if made {
         for op in kept.outbox.iter_mut().filter(|op| of(op)) {
@@ -523,12 +551,13 @@ fn released(account: &Arc<Account>, id: &str, made: bool) {
     } else {
         kept.outbox.retain(|op| !of(op));
     }
-    live.keep();
+    let is_kept = live.keep();
     publish(&mut live);
     live.nudged = true;
     account.wake.notify_one();
     drop(live);
     told();
+    is_kept
 }
 
 /// The accounts' keys in the settings' order.
@@ -546,6 +575,43 @@ pub(super) fn awaited() -> Vec<String> {
     };
     ORDER.lock().unwrap().iter().filter(|key| !shown(key)).cloned().collect()
 }
+
+/// Glance going: what is kept of each account and could not be written is tried again, till `until`. Where it cannot be by then,
+/// the events changed and not sent are put beside Glance's settings, in "unsaved notes", not lost with it (and said so in the
+/// journal).
+pub(super) fn ends(until: Instant) {
+    let accounts = ACCOUNTS.lock().unwrap().clone();
+    for account in accounts {
+        loop {
+            let mut live = account.live.lock().unwrap();
+            if !live.unkept || live.gone || live.keep() {
+                break;
+            }
+            let left = until.saturating_duration_since(Instant::now());
+            if !left.is_zero() {
+                drop(live);
+                std::thread::sleep(left.min(ENDS_AGAIN));
+                continue;
+            }
+            let mut unsent = crate::calendar::local::empty();
+            unsent.components.extend(live.kept.outbox.iter().filter_map(Op::after));
+            let name = file(&live.account.key, "ics");
+            drop(live);
+            if unsent.components.is_empty() {
+                break;
+            }
+            let (path, put) = crate::notes::store::put_aside(&crate::notes::aside(), &name, &ics::written(std::slice::from_ref(&unsent)));
+            crate::journal::note(match put {
+                Ok(()) => format!("calendar: what was changed in an account could not be written; it is in {}", path.display()),
+                Err(error) => format!("calendar: what was changed in an account could not be written, nor put in {} ({error})", path.display()),
+            });
+            break;
+        }
+    }
+}
+
+/// How often it is tried again as Glance goes.
+const ENDS_AGAIN: Duration = Duration::from_millis(200);
 
 /// The accounts whose calendars are shown as they were as Glance ran last, their providers not asked since.
 pub(super) fn not_asked() -> Vec<String> {
@@ -616,9 +682,7 @@ pub fn follow_settings(settings: &crate::settings::Settings) {
     // (Moved to an account disconnected before they were made there: they stay where they were. What was kept of the
     // account is let go of once they do, else the next start tells them again: see `disconnected`.)
     for (key, unmade) in unmade {
-        if told_all(unmade) {
-            forget(&key);
-        }
+        tell_all(key, unmade);
     }
 }
 
@@ -714,6 +778,8 @@ fn publish(live: &mut Live) {
         let key = calendar_key(&live.account.key, &calendar.id);
         let mut published = Calendar::of(&key, &calendar.name, calendar.colour, provider_kind(provider), calendar.writable, &component, state.clone());
         published.primary = calendar.primary;
+        // (Another's trouble, or a change not taken, says nothing of what this one was read as.)
+        published.as_last = !live.refused_of.as_ref().is_some_and(|refused| !refused.contains(&calendar.id));
         published.holidays_of = match provider {
             Provider::Google => super::google::holidays_of(&calendar.id).map(String::from),
             Provider::Microsoft => None,
@@ -745,46 +811,50 @@ pub(super) fn put_back(key: &str, edit: impl FnOnce(&mut Component)) -> Option<b
 pub struct Moving {
     id: String,
     from: Origin,
+    /// The calendar it is moved from now.
+    source: String,
 }
 
 /// The event `uid` of the calendar `from`, `events` as it is there, about to be moved to another account's calendar.
 /// One nothing but Glance has (the local calendar's, one made and not sent yet) is taken along by it, and one moved to
 /// `from` and not made there yet moves from where it was first: there is nothing to be taken away from `from` later
-/// then, only the change waiting to be let go of (which it is here).
+/// then, only the change waiting to be let go of (which it is once the event is kept where it goes: see `move_in`).
 pub fn moving(from: &str, uid: &str, events: &[Component]) -> Moving {
     let id = super::remote::new_id(8);
     let whole = || Some(ics::written(events));
-    let Some(account) = account_of(from) else { return Moving { id, from: Origin { calendar: from.into(), events: whole() } } };
+    let source = from.to_string();
+    let Some(account) = account_of(from) else { return Moving { id, from: Origin { calendar: from.into(), events: whole() }, source } };
     let mut live = account.live.lock().unwrap();
     let skip = usize::from(live.sending);
     let calendar = live.kept.calendars.iter().find(|c| calendar_key(&live.account.key, &c.id) == from).map(|c| c.id.clone());
     let of = |op: &Op| Some(&op.calendar) == calendar.as_ref() && op.uid == uid;
     let Some(made) = live.kept.outbox.iter().skip(skip).find(|op| of(op) && op.makes()).cloned() else {
-        return Moving { id, from: Origin { calendar: from.into(), events: None } };
+        return Moving { id, from: Origin { calendar: from.into(), events: None }, source };
     };
-    let mut at = 0;
-    live.kept.outbox.retain(|op| {
-        at += 1;
-        at <= skip || !of(op)
-    });
-    live.keep();
+    live.leaving = live.kept.outbox.extract_if(skip.., |op| of(op)).collect();
     publish(&mut live);
     match made.ties.into_iter().find_map(|tie| tie.from.map(|from| (tie.id, from))) {
-        Some((id, from)) => Moving { id, from },
-        None => Moving { id, from: Origin { calendar: from.into(), events: whole() } },
+        Some((id, from)) => Moving { id, from, source },
+        None => Moving { id, from: Origin { calendar: from.into(), events: whole() }, source },
     }
 }
 
 /// The event `uid` (`events`: its series and its times) made in the calendar `key` for `moving`, and taken away from
-/// where it was once it is made. Whether it is to be (else it is as it was).
+/// where it was once it is made. Whether it is to be, which is kept on the disk (else it is as it was).
 pub fn move_in(key: &str, uid: &str, events: Vec<Component>, moving: Moving) -> bool {
-    let Moving { id, from } = moving;
-    let tie = Tie { id: id.clone(), made: vec![uid.to_string()], from: Some(from.clone()) };
+    let Moving { id, from, source } = moving;
+    let tie = Tie { id, made: vec![uid.to_string()], from: Some(from) };
     let added = make(key, Making::In(tie), |calendar| events.into_iter().for_each(|event| crate::calendar::edit::add(calendar, event))) == Some(true);
-    if !added {
-        match &from.events {
-            Some(events) => store::not_moved(&from.calendar, events_in(events)),
-            None => _ = tell(MoveOver { id, made: false, from }),
+    if let Some(account) = account_of(&source) {
+        let mut live = account.live.lock().unwrap();
+        let leaving = std::mem::take(&mut live.leaving);
+        if !leaving.is_empty() {
+            if !added {
+                let at = usize::from(live.sending);
+                live.kept.outbox.splice(at..at, leaving);
+                publish(&mut live);
+            }
+            live.keep();
         }
     }
     added
@@ -821,7 +891,7 @@ fn make(key: &str, making: Making, edit: impl FnOnce(&mut Component)) -> Option<
     }
     let Some(calendar) = live.kept.calendars.iter().find(|c| calendar_key(&live.account.key, &c.id) == key).filter(|c| c.writable).map(|c| c.id.clone()) else { return None };
     let before = live.shown.get(key).cloned()?;
-    let was = matches!(making, Making::In(_) | Making::Back).then(|| live.kept.clone());
+    let was = matches!(making, Making::In(_) | Making::Back).then(|| (live.kept.clone(), live.unkept));
     let mut after = before.clone();
     edit(&mut after);
     let provider = live.account.provider;
@@ -875,15 +945,19 @@ fn make(key: &str, making: Making, edit: impl FnOnce(&mut Component)) -> Option<
         in_turn(&mut live.kept.outbox[skip..], &ties);
     }
     let kept = live.keep();
-    if let Some(was) = was.filter(|_| !kept) {
-        live.kept = was;
+    if let Some(was) = was.as_ref().filter(|_| !kept) {
+        live.kept = was.0.clone();
+        live.unkept = was.1;
         return Some(false);
     }
     publish(&mut live);
     live.nudged = true;
     account.wake.notify_one();
     drop(live);
-    tell_moves(&account);
+    // (Put back as a move is told of, what else is to be told is by whoever tells it: it may be of this very account.)
+    if was.is_none() {
+        tell_moves(&account);
+    }
     Some(kept)
 }
 
@@ -1298,7 +1372,7 @@ fn read(account: &Account, token: &str) -> Result<(), Failure> {
     };
     let today = Day::today();
     let mut read: Vec<KeptCalendar> = Vec::new();
-    let mut refused = None;
+    let (mut refused, mut refused_of) = (None, Vec::new());
     for found in listed {
         let mut calendar = account.live.lock().unwrap().kept.calendars.iter().find(|c| c.id == found.id).cloned().unwrap_or_default();
         (calendar.id, calendar.name, calendar.colour, calendar.primary, calendar.writable) = (found.id.clone(), found.name, found.colour, found.primary, found.writable);
@@ -1341,6 +1415,7 @@ fn read(account: &Account, token: &str) -> Result<(), Failure> {
                 // the others read still.
                 Err(Failure::Refused(status)) => {
                     refused = Some(status);
+                    refused_of.push(calendar.id.clone());
                     calendar.cursor = None;
                     break;
                 }
@@ -1358,6 +1433,7 @@ fn read(account: &Account, token: &str) -> Result<(), Failure> {
         store::unpublish(&calendar_key(&live.account.key, &gone.id));
     }
     live.kept.calendars = read;
+    live.refused_of = Some(refused_of);
     live.standing = refused.map_or(Standing::Ready, |status| Standing::Failing(Why::Answer(status)));
     live.keep();
     publish(&mut live);
@@ -1414,12 +1490,22 @@ fn run(account: Arc<Account>) {
     let mut anew = false;
     loop {
         {
-            let live = account.live.lock().unwrap();
+            let mut live = account.live.lock().unwrap();
+            // (What could not be kept, or told of where it was moved from, tried again: signed in or not.)
+            if live.unkept {
+                live.keep();
+            }
+            if !live.kept.settled.is_empty() && !live.gone {
+                drop(live);
+                tell_moves(&account);
+                live = account.live.lock().unwrap();
+            }
             let now = Instant::now();
             let held = hold.filter(|until| now < *until);
+            let most = if live.unkept || !live.kept.settled.is_empty() { READ_AGAIN } else { Duration::MAX };
             let (mut live, _) = match held {
-                Some(until) => account.wake.wait_timeout_while(live, until - now, |live| !live.gone).unwrap(),
-                None => account.wake.wait_timeout_while(live, next.saturating_duration_since(now), |live| !live.gone && !live.nudged).unwrap(),
+                Some(until) => account.wake.wait_timeout_while(live, (until - now).min(most), |live| !live.gone).unwrap(),
+                None => account.wake.wait_timeout_while(live, next.saturating_duration_since(now).min(most), |live| !live.gone && !live.nudged).unwrap(),
             };
             if live.gone {
                 // (Its calendars and files went as it was disconnected: see `follow_settings`.)
@@ -1458,6 +1544,7 @@ fn run(account: Arc<Account>) {
             Ok(token) => send_outbox(&account, &token).and_then(|waiting| read(&account, &token).map(|()| waiting)),
             Err(Why::SignInAgain) => {
                 let mut live = account.live.lock().unwrap();
+                live.refused_of = None;
                 live.standing = Standing::SignInAgain;
                 publish(&mut live);
                 drop(live);
@@ -1495,6 +1582,7 @@ fn run(account: Arc<Account>) {
             Settled::Failed(why, wait) => {
                 tries += 1;
                 live.standing = Standing::Failing(why);
+                live.refused_of = None;
                 let until = Instant::now() + wait;
                 hold = Some(until);
                 until
@@ -1752,6 +1840,114 @@ mod tests {
         assert!(titles(&there).is_empty() && titles(&was).contains(&"new".to_string()) && outbox(&from)[0].makes());
         let_go(&from, &was);
         let_go(&to, &there);
+    }
+
+    /// An event is taken away from where it is only once it is kept on the disk for where it goes: into this PC's calendar in
+    /// the file of those put back, into an account's in what is kept of it. Where that cannot be written, it is not moved.
+    #[test]
+    fn an_event_is_not_taken_away_before_it_is_kept_where_it_goes() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _one = crate::pretending();
+        let hold = |name: &str| std::fs::File::options().create(true).write(true).truncate(false).share_mode(0).open(folder().join(name)).unwrap();
+        let event = serde_json::json!({ "id": "e1", "summary": "only one", "start": { "date": "2026-12-07" }, "end": { "date": "2026-12-08" }, "organizer": { "self": true } });
+        let shown = |key: &str| store::snapshot().calendars.iter().find(|c| c.key == key).map_or(0, |c| c.records.iter().filter(|r| r.master.as_ref().is_some_and(|m| m.text("SUMMARY").as_deref() == Some("only one"))).count());
+        let on_disk = |of: &Arc<Account>| kept_of(&of.live.lock().unwrap().account.key).unwrap().outbox;
+        let (from, was) = running_google(vec![event]);
+        let (to, there) = running_google(Vec::new());
+        std::fs::create_dir_all(folder()).unwrap();
+        // (The file of those put back read before.)
+        store::forget_put_back("none");
+        std::fs::write(folder().join("back.json"), "[]").unwrap();
+        let held = hold("back.json");
+        assert!(store::move_to(&was, "e1", store::LOCAL).is_none());
+        assert!((shown(&was), shown(store::LOCAL)) == (1, 0) && from.live.lock().unwrap().kept.outbox.is_empty());
+        drop(held);
+        // One made here and not sent, to an account whose file is held: it is to be made here still.
+        let new = calendar("BEGIN:VEVENT\r\nUID:n1\r\nDTSTART;VALUE=DATE:20261209\r\nSUMMARY:only one\r\nEND:VEVENT\r\n").components;
+        assert!(change(&was, |calendar| calendar.components.extend(new)));
+        let unsent = on_disk(&from);
+        let held = hold(&file(&to.live.lock().unwrap().account.key, "json"));
+        assert!(store::move_to(&was, "n1", &there).is_none() && store::move_to(&was, "e1", &there).is_none());
+        assert!((shown(&was), shown(&there)) == (2, 0) && on_disk(&from) == unsent && from.live.lock().unwrap().kept.outbox == unsent);
+        assert!(to.live.lock().unwrap().kept.outbox.is_empty());
+        drop(held);
+        // (While it is on its way both have it, not neither.)
+        let moving = moving(&was, "n1", &[]);
+        from.live.lock().unwrap().keep();
+        assert!(on_disk(&from) == unsent && shown(&was) == 1);
+        assert!(!move_in("acc-none:x", "n1", Vec::new(), moving));
+        assert!(shown(&was) == 2 && on_disk(&from) == unsent);
+        store::move_to(&was, "n1", &there).unwrap();
+        assert!(on_disk(&from).is_empty() && on_disk(&to).len() == 1);
+
+        let uid = store::move_to(&was, "e1", store::LOCAL).unwrap();
+        assert!(std::fs::read_to_string(folder().join("back.json")).unwrap().contains(&uid) && on_disk(&from).len() == 1);
+        assert_eq!((shown(&was), shown(store::LOCAL)), (0, 1));
+        store::forget_put_back(&uid);
+        let_go(&from, &was);
+        let_go(&to, &there);
+    }
+
+    /// What is told of an event refused where it was moved, and cannot be yet (the file of the account it was in held, that not read
+    /// since Glance started, or the file of those put back on this PC), is told again soon, though the account it was moved to is
+    /// signed in to no more and has nothing to send.
+    #[test]
+    fn an_event_not_put_back_yet_is_soon() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let _one = crate::pretending();
+        let titles = |key: &str| -> Vec<String> { store::snapshot().calendars.iter().find(|c| c.key == key).map(|c| c.records.iter().filter_map(|r| r.master.as_ref()?.text("SUMMARY")).collect()).unwrap_or_default() };
+        store::forget_put_back("none");
+        for what in ["held", "unread", "this PC's"] {
+            let (from, was) = running_google(Vec::new());
+            let (to, there) = running_google(Vec::new());
+            let new = calendar("BEGIN:VEVENT\r\nUID:n1\r\nDTSTART;VALUE=DATE:20261209\r\nSUMMARY:mine\r\nEND:VEVENT\r\n").components;
+            assert!(change(&was, |calendar| calendar.components.extend(new)));
+            store::move_to(&was, "n1", &there).unwrap();
+            let name = file(&from.live.lock().unwrap().account.key, "json");
+            let is_local = what == "this PC's";
+            {
+                let mut live = to.live.lock().unwrap();
+                let mut op = live.kept.outbox.remove(0);
+                if is_local {
+                    op.ties.iter_mut().for_each(|tie| tie.from.as_mut().unwrap().calendar = store::LOCAL.into());
+                }
+                let_go_together(&mut live.kept, &op);
+                live.keep();
+                publish(&mut live);
+            }
+            let back = folder().join("back.json");
+            if is_local {
+                std::fs::write(&back, "[]").unwrap();
+            }
+            let held = std::fs::File::options().read(true).share_mode(0).open(if is_local { back } else { folder().join(name) }).unwrap();
+            if what == "unread" {
+                let mut live = from.live.lock().unwrap();
+                *live = Live::begun(live.account.clone());
+                assert!(live.unread);
+            }
+            // (Neither has a token: nothing is asked of anyone.)
+            let threads = [&from, &to].map(|account| {
+                let account = account.clone();
+                std::thread::spawn(move || run(account))
+            });
+            std::thread::sleep(Duration::from_millis(500));
+            let place = if is_local { store::LOCAL } else { &was };
+            let is_there = || titles(place).contains(&"mine".to_string());
+            assert!(!is_there() && to.live.lock().unwrap().kept.settled.len() == 1, "{what}");
+            drop(held);
+            assert!((0..100).any(|_| { std::thread::sleep(Duration::from_millis(100)); is_there() }), "{what}: in no calendar");
+            assert!((0..100).any(|_| { std::thread::sleep(Duration::from_millis(100)); to.live.lock().unwrap().kept.settled.is_empty() }), "{what}");
+            if is_local {
+                store::forget_put_back("n1");
+            }
+            let_go(&from, &was);
+            let_go(&to, &there);
+            for account in [&from, &to] {
+                account.live.lock().unwrap().gone = true;
+                account.wake.notify_one();
+            }
+            threads.map(|thread| thread.join().unwrap());
+        }
     }
 
     /// An event refused where it was moved is put back once, and never over what became of it since: where the account it was in
@@ -2187,8 +2383,7 @@ mod tests {
         mark_gone("acc-keep");
         mark_gone("acc-gone");
         for (key, unmade) in disconnected(&[CalendarAccount { key: "acc-keep".into(), provider: Provider::Google, email: String::new(), who: String::new(), open: None }]) {
-            assert!(told_all(unmade));
-            forget(&key);
+            tell_all(key, unmade);
         }
         let left = |name: &str| dir.join(name).exists();
         assert!(left("acc-keep.json") && left("acc-keep.token") && !left("acc-keep.gone") && left("timetable.ics"));
@@ -2222,8 +2417,7 @@ mod tests {
             let settings = crate::settings::Settings::load(&dir).unwrap();
             assert!(settings.calendar_accounts.is_empty());
             for (key, unmade) in disconnected(&settings.calendar_accounts) {
-                assert!(told_all(unmade));
-                forget(&key);
+                tell_all(key, unmade);
             }
             settings.save(&dir).unwrap();
         }

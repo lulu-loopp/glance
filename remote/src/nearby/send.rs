@@ -601,6 +601,11 @@ pub(super) fn getting_ready(tell: impl Fn(State)) -> impl FnMut() {
     }
 }
 
+/// A file is another than the one offered.
+pub(super) fn changed_since() -> std::io::Error {
+    std::io::Error::other("a file was changed while it was being sent")
+}
+
 /// How a sending to `device` ended (see `send`): none where the device was not reached.
 fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], job: &Job, tell: &(dyn Fn(State) + Sync)) -> std::io::Result<Option<State>> {
     let host = http::host_of(device.address);
@@ -691,10 +696,17 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
         http::ask(&mut stream, "POST", &path_query, &host, size, false)?;
         // (Words the device keeps as a file: their own bytes, as UTF-8.)
         let mut from: Box<dyn Read> = match thing {
-            Outgoing::File { path, .. } => Box::new(std::fs::File::open(path)?),
+            Outgoing::File { path, .. } => {
+                let file = std::fs::File::open(path)?;
+                if file.metadata()?.len() != size {
+                    return Err(changed_since());
+                }
+                Box::new(file)
+            }
             Outgoing::Words { words, .. } => Box::new(std::io::Cursor::new(words.as_bytes())),
         };
         let mut chunk = vec![0u8; 256 << 10];
+        let mut gone = 0u64;
         loop {
             if job.cancelled() {
                 drop(stream);
@@ -702,6 +714,11 @@ fn sending(own: &tls::Own, me: &Info, device: &Device, outgoing: &[Outgoing], jo
                 return Ok(Some(State::Cancelled));
             }
             let read = from.read(&mut chunk)?;
+            gone += read as u64;
+            // (Written to meanwhile: the device was told how long it is, and would take what is not whole for all of it.)
+            if gone > size || (read == 0 && gone < size) {
+                return Err(changed_since());
+            }
             if read == 0 {
                 break;
             }

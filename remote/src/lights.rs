@@ -443,13 +443,16 @@ pub fn set(config: &Config, on: bool, light: &Light, superseded: &dyn Fn() -> bo
 /// before. What was sent then may have been dropped by some (see `QUIET`): done again once they were left alone.
 fn set_by(server: &dyn Fn() -> std::io::Result<Client>, strip_leds: u32, on: bool, light: &Light, superseded: &dyn Fn() -> bool, last: &mut Option<Instant>) -> std::io::Result<Option<usize>> {
     let mut hurried = last.is_some_and(|last| last.elapsed() < QUIET);
+    let mut set = None;
     // (Begun again, a few times at most, should the devices there are change under it.)
     for _ in 0..TRIES {
         match set_those_there(&mut server()?, strip_leds, on, light, superseded, last)? {
             Done::GivenUp => return Ok(None),
-            Done::Others => {}
+            // (Those sent something may have dropped it, and are told as OpenRGB has them, not as they are.)
+            Done::Others => (hurried, set) = (true, None),
             Done::Set { devices, doubtful } if !hurried && !doubtful => return Ok(Some(devices)),
-            Done::Set { .. } => {
+            Done::Set { devices, .. } => {
+                set = Some(devices);
                 if !waited(QUIET.saturating_sub(last.map_or(QUIET, |last| last.elapsed())), superseded) {
                     return Ok(None);
                 }
@@ -457,7 +460,7 @@ fn set_by(server: &dyn Fn() -> std::io::Result<Client>, strip_leds: u32, on: boo
             }
         }
     }
-    Err(std::io::Error::other("the lighting devices keep changing"))
+    set.map(Some).ok_or_else(|| std::io::Error::other("the lighting devices keep changing"))
 }
 
 /// Waits `long`, false where the lights are wanted otherwise by then.

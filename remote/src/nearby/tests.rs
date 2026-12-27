@@ -1141,6 +1141,24 @@ fn left_of(both: &Both, session: &str, cut: impl FnOnce(&[u8]) -> usize) -> Path
     so_far
 }
 
+/// The power gone as the third was written down: zeros right after the second, which was answered, and stays.
+#[test]
+fn zeros_after_what_was_answered_do_not_unsay_it() {
+    let both = both("zeros-after", Some(Answer { take: true, trust: false }), Kept { on: true, ..Kept::default() });
+    let (session, upload) = three_offered(&both);
+    for file in ["a", "b"] {
+        assert_eq!(without_certificate(&both, &upload(file), b"hello").0, 200);
+    }
+    drop(both.receiver.session.lock().unwrap().take());
+    let so_far = both.receiver.receipts.join(format!("{session}.coming"));
+    let mut written = std::fs::read(&so_far).unwrap();
+    written.extend([0; 60]);
+    std::fs::write(&so_far, &written).unwrap();
+    let there = in_the_inbox(&both);
+    let _again = started_again(&both);
+    assert_eq!((in_the_inbox(&both), receipts(&both)[0].files.len()), (there, 2));
+}
+
 /// Nothing shows a record written by such a version to be whole, however it ends: what it does not name stays in the inbox.
 #[test]
 fn a_record_that_may_have_lost_its_end_lets_no_file_go() {

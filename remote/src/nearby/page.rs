@@ -258,6 +258,7 @@ impl Receiver {
 
 /// A file or words this PC sends a page: where the file is, or the words (fetched as a file's bytes are), the name it is
 /// told, how large, its type.
+#[derive(Clone)]
 struct Sent {
     path: Option<PathBuf>,
     words: Option<String>,
@@ -474,12 +475,13 @@ impl Pages {
     /// A piece of thing `at` of sending `job` offered to the page of `phone`: its bytes from `from`, `PIECE` at most.
     pub fn piece_of(&self, phone: &str, job: u64, at: usize, from: u64) -> Result<Vec<u8>, Refused> {
         use std::io::{Read, Seek, SeekFrom};
-        let mut offered = self.offered.lock().unwrap();
-        let offer = offered.get_mut(phone).filter(|offer| offer.job == job).ok_or((404, "no such sending"))?;
-        if offer.going.cancelled() {
-            return Err((410, "the sending was cancelled"));
+        /// The sending `job` offered to `phone`, not cancelled.
+        fn going<'a>(offered: &'a mut HashMap<String, Offer>, phone: &str, job: u64) -> Result<&'a mut Offer, Refused> {
+            let offer = offered.get_mut(phone).filter(|offer| offer.job == job).ok_or((404, "no such sending"))?;
+            if offer.going.cancelled() { Err((410, "the sending was cancelled")) } else { Ok(offer) }
         }
-        let sent = offer.sent.get(at).ok_or((404, "no such file"))?;
+        // (Read with nothing held: a slow drive, or a cloud, keeps no other phone waiting, nor a cancelling.)
+        let sent = going(&mut self.offered.lock().unwrap(), phone, job)?.sent.get(at).cloned().ok_or((404, "no such file"))?;
         if from > sent.size {
             return Err((416, "beyond the file"));
         }
@@ -488,12 +490,17 @@ impl Pages {
             (Some(path), _) => {
                 let mut bytes = vec![0u8; wanted];
                 let mut file = std::fs::File::open(path).map_err(|_| (500, "the file cannot be read"))?;
+                if file.metadata().map_or(true, |now| now.len() != sent.size) {
+                    return Err((500, "the file was changed"));
+                }
                 file.seek(SeekFrom::Start(from)).and_then(|_| file.read_exact(&mut bytes)).map_err(|_| (500, "the file cannot be read"))?;
                 bytes
             }
             (None, Some(words)) => words.as_bytes()[from as usize..from as usize + wanted].to_vec(),
             (None, None) => unreachable!("a file or words"),
         };
+        let mut offered = self.offered.lock().unwrap();
+        let offer = going(&mut offered, phone, job)?;
         offer.moves(at, from, from + wanted as u64)?;
         if offer.progress.elapsed() >= PROGRESS_EVERY {
             offer.progress = Instant::now();

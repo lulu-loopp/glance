@@ -73,6 +73,8 @@ pub struct Calendar {
     pub records: Arc<Vec<Record>>,
     pub zones: Arc<Zones>,
     pub state: State,
+    /// Whether, stale, it is as it was read last (else it is as it is now, the trouble another's of its account).
+    pub as_last: bool,
     /// Whether it is its account's own (the one new events go to unless another is chosen).
     pub primary: bool,
     /// The region whose public holidays it is, where it is one of those its provider offers (see
@@ -83,7 +85,7 @@ pub struct Calendar {
 impl Calendar {
     /// A calendar read from its iCalendar text (its VCALENDAR).
     pub fn of(key: &str, name: &str, colour: u32, kind: Kind, writable: bool, calendar: &Component, state: State) -> Calendar {
-        Calendar { key: key.into(), name: name.into(), colour, kind, writable, shown: true, records: Arc::new(events::records(calendar)), zones: Arc::new(Zones::of(calendar)), state, primary: false, holidays_of: None }
+        Calendar { key: key.into(), name: name.into(), colour, kind, writable, shown: true, records: Arc::new(events::records(calendar)), zones: Arc::new(Zones::of(calendar)), state, as_last: true, primary: false, holidays_of: None }
     }
 }
 
@@ -136,10 +138,12 @@ pub fn snapshot() -> Arc<Snapshot> {
 
 /// `calendar` published in the place of the one of its key (or after the others).
 pub(super) fn publish(calendar: Calendar) {
+    // (What was chosen before what is shown, as `follow_settings` takes them.)
+    let chosen = CHOSEN.lock().unwrap();
     let mut shown = SNAPSHOT.lock().unwrap();
     let now = shown.get_or_insert_with(|| Arc::new(Snapshot::default()));
     let mut next = (**now).clone();
-    let shown = !CHOSEN.lock().unwrap().hidden.contains(&calendar.key);
+    let shown = !chosen.hidden.contains(&calendar.key);
     let calendar = Calendar { shown, ..calendar };
     match next.calendars.iter().position(|c| c.key == calendar.key) {
         Some(at) => next.calendars[at] = calendar,
@@ -761,19 +765,6 @@ pub(super) fn put_back(key: &str, events: Vec<Component>) -> bool {
     true
 }
 
-/// The event `events` just taken out of the calendar `key` to be moved, and not moved, there again (nothing became of it
-/// since): kept as `put_back` keeps it, or, where that cannot be now, as any change made there is, shown and written once it
-/// can be.
-pub(super) fn not_moved(key: &str, events: Vec<Component>) {
-    if put_back(key, events.clone()) {
-        return;
-    }
-    let edit = again(&crate::calendar::ics::written(&events));
-    if key == LOCAL || !super::account::change(key, |calendar| edit(calendar)) {
-        change_local(edit);
-    }
-}
-
 /// The events of `record` (its series first, then its times) as they are made anew by `uid`: a time Google gave as
 /// taken out of the series (cancelled) written as one (an EXDATE), what tells them with their provider left behind.
 fn copied(record: &events::Record, uid: &str) -> Vec<Component> {
@@ -863,10 +854,10 @@ pub fn take_apart() -> Option<String> {
 pub fn start(told: impl Fn() + Send + 'static) {
     {
         let mut own = OWN.lock().unwrap();
-        let local = Local::open(Folder { path: crate::settings::config_dir(), apart: crate::update::language().pick("（冲突副本）", " (conflicted copy)") });
+        let mut local = Local::open(Folder { path: crate::settings::config_dir(), apart: crate::update::language().pick("（冲突副本）", " (conflicted copy)") });
         own.shown = local.calendar().clone();
         (own.known, own.held) = (local.known, local.held);
-        own.apart = local.apart.clone();
+        own.apart = local.apart.take();
         own.local = Some(local);
         // (Read again below, where it cannot be now.)
         read_back(&mut own);
@@ -904,6 +895,9 @@ fn turn(mut own: std::sync::MutexGuard<Own>, unwritten: &mut bool) -> bool {
         // Looked at again: read where it changed outside (and nothing waits to be written over it).
         let changed = own.local.as_mut().is_some_and(Local::refresh);
         (own.known, own.held) = own.local.as_ref().map_or((false, false), |local| (local.known, local.held));
+        if let Some(copy) = own.local.as_mut().and_then(|local| local.apart.take()) {
+            own.apart = Some(copy);
+        }
         if changed {
             own.shown = own.local.as_ref().unwrap().calendar().clone();
             publish_own(&own);
@@ -932,8 +926,9 @@ fn turn(mut own: std::sync::MutexGuard<Own>, unwritten: &mut bool) -> bool {
             crate::journal::note(format!("calendar: not written ({problem:?})"));
         }
     }
-    // (Its file held, or its disk full: what was changed here stays, before what was since, till it is written.)
-    *unwritten = matches!(written, Err(local::Problem::Unwritten(_)));
+    // (Its file held, its disk full, or what is there no calendar now: what was changed here stays, before what was since, till
+    // it is written.)
+    *unwritten = written.is_err();
     if *unwritten {
         own.waiting.splice(0..0, changes);
     }
@@ -959,6 +954,11 @@ fn turn(mut own: std::sync::MutexGuard<Own>, unwritten: &mut bool) -> bool {
 /// Glance going: what was changed in the local calendar is waited for to be written, till `until`. Where it cannot be by then,
 /// the calendar as it is shown is put beside Glance's settings, in "unsaved notes", not lost with it (and said so in the journal).
 pub fn ends(until: std::time::Instant) {
+    own_ends(until);
+    super::account::ends(until);
+}
+
+fn own_ends(until: std::time::Instant) {
     let mut own = OWN.lock().unwrap();
     loop {
         if own.waiting.is_empty() && !own.writing {
@@ -1054,7 +1054,7 @@ pub fn comings(snapshot: &Snapshot, today: Day, here: &dyn Zone) -> crate::remin
             found.unread.push(calendar.key.clone());
             continue;
         }
-        if matches!(calendar.state, State::Stale(_)) {
+        if matches!(calendar.state, State::Stale(_)) && calendar.as_last {
             found.was.push(calendar.key.clone());
         }
         for record in calendar.records.iter() {
@@ -1070,6 +1070,18 @@ pub fn comings(snapshot: &Snapshot, today: Day, here: &dyn Zone) -> crate::remin
         }
     }
     found
+}
+
+/// The calendars, and those the reminders are to take as not read (see `awaited`) and as read last (see `as_before`), all of one
+/// moment: what is asked after the calendars were published again is not of them.
+pub fn standing() -> (Arc<Snapshot>, Vec<String>, Vec<String>) {
+    loop {
+        let shown = snapshot();
+        let (unread, was) = (awaited(&shown), as_before());
+        if snapshot().generation == shown.generation {
+            return (shown, unread, was);
+        }
+    }
 }
 
 /// The calendars shown as they were read last though nothing says so where they are shown, those of an account by its key: this
@@ -1114,6 +1126,18 @@ pub fn days_of(when: &When, from: Day, to: Day, here: &dyn Zone) -> Vec<Day> {
         }
     };
     (from.number()..to.number()).map(Day::from_number).filter(|&day| on(day)).collect()
+}
+
+/// In a test, the event `uid` put in the local calendar by it gone, and all that waits.
+#[cfg(test)]
+pub(super) fn forget_put_back(uid: &str) {
+    let mut own = OWN.lock().unwrap();
+    assert!(read_back(&mut own));
+    own.waiting.clear();
+    own.back.clear();
+    assert!(keep_back(&own));
+    local::remove(&mut own.shown, uid);
+    publish_own(&own);
 }
 
 #[cfg(test)]

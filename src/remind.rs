@@ -148,12 +148,12 @@ pub struct Kept {
     /// Those of them that were not to be read at all, not even as they were read last.
     #[serde(skip_serializing_if = "BTreeSet::is_empty")]
     pub events_unread: BTreeSet<String>,
-    /// The to-dos and events looked at as they were read last, by their keys, since they were read: what of them was not told of
-    /// then is not once they are read again.
+    /// The to-dos and events looked at as they were read last, by their keys, since they were read, and when each was last: what
+    /// of them was not told of by then is not once they are read again.
     #[serde(skip)]
-    pub looked: BTreeSet<String>,
+    pub looked: BTreeMap<String, Local>,
     #[serde(skip)]
-    pub events_looked: BTreeSet<String>,
+    pub events_looked: BTreeMap<String, Local>,
 }
 
 impl Kept {
@@ -323,11 +323,11 @@ pub fn look(todos: Todos, events: Option<&Events>, kept: &mut Kept, now: Local, 
             let (key, due) = (key(item)?, item.due?);
             Some((key, Timing { reminder: rules.told_at(due), own: due_at(due), timed: due.time.is_some(), over: None }, item.clone()))
         });
-        found(things.collect(), &mut kept.told, &mut kept.later, |_| false, |key| if was || looked_at.contains(key) { last } else { todos_last }, now)
+        found(things.collect(), &mut kept.told, &mut kept.later, |_| false, |key| looked_at.get(key).copied().unwrap_or(if was { last } else { todos_last }), now)
     });
     kept.looked = match &todos {
-        Some(todos) if was => looked_at.into_iter().chain(todos.live.keys().cloned()).collect(),
-        Some(_) => BTreeSet::new(),
+        Some(todos) if was => looked_at.into_iter().chain(todos.live.keys().map(|key| (key.clone(), now))).collect(),
+        Some(_) => BTreeMap::new(),
         None => looked_at,
     };
     let events = events.map(|events| {
@@ -346,9 +346,9 @@ pub fn look(todos: Todos, events: Option<&Events>, kept: &mut Kept, now: Local, 
         let unread_then = std::mem::take(&mut kept.events_unread);
         kept.events_unread = events.unread.iter().cloned().collect();
         let first = |key: &str| !of_was(key) || calendar_of(key).is_some_and(|calendar| unread_then.iter().any(|unread| covers(unread, calendar)));
-        let last = |key: &str| calendar_of(key).filter(|_| first(key) && !looked_at.contains(key)).map_or(last, |calendar| read_last(&|was| covers(was, calendar)));
+        let last = |key: &str| looked_at.get(key).copied().unwrap_or_else(|| calendar_of(key).filter(|_| first(key)).map_or(last, |calendar| read_last(&|was| covers(was, calendar))));
         let found = found(things.collect(), &mut kept.event_told, &mut kept.event_later, unread, last, now);
-        kept.events_looked = looked_at.iter().filter(|key| unread(key) || of_was(key)).chain(found.live.keys().filter(|key| of_was(key))).cloned().collect();
+        kept.events_looked = looked_at.iter().filter(|(key, _)| unread(key) || of_was(key)).map(|(key, at)| (key.clone(), *at)).chain(found.live.keys().filter(|key| of_was(key)).map(|key| (key.clone(), now))).collect();
         found
     });
     if events.is_none() {
@@ -632,12 +632,17 @@ pub fn start() {
         // (Not written: told in the journal once, till it is written again.)
         let mut unwritten = false;
         loop {
-            // (What was pressed is done once the to-dos are read: pressed as Windows started Glance for it, it came first.)
+            // (What was pressed on a to-do's is done once they are read: pressed as Windows started Glance for it, it came first.)
             let known = || crate::todo::standing() != Standing::Unread;
+            let of_todo = |asked: &crate::toast::Asked| matches!(asked.args.split(':').next(), Some("done" | "later"));
             let asked = {
                 let waiting = ASKED.lock().unwrap();
-                let (mut waiting, _) = WAKE.wait_timeout_while(waiting, std::time::Duration::from_secs(10), |asked| asked.is_empty() || !known()).unwrap();
-                if known() { std::mem::take(&mut *waiting) } else { Vec::new() }
+                let (mut waiting, _) = WAKE.wait_timeout_while(waiting, std::time::Duration::from_secs(10), |asked| asked.iter().all(of_todo) && (asked.is_empty() || !known())).unwrap();
+                let known = known();
+                let (now, later) = std::mem::take(&mut *waiting).into_iter().partition(|asked| known || !of_todo(asked));
+                *waiting = later;
+                let now: Vec<crate::toast::Asked> = now;
+                now
             };
             let (on, rules, zh) = {
                 let settings = crate::app().settings.lock().unwrap();
@@ -653,15 +658,15 @@ pub fn start() {
                 let standing = crate::todo::standing();
                 let items: Vec<Item> = if let Standing::Known(list) | Standing::Was(list) = &standing { list.items().into_iter().cloned().collect() } else { Vec::new() };
                 let comings = (rules.event_lead.is_some() || rules.event_all_day).then(|| {
-                    let snapshot = crate::calendar::store::snapshot();
+                    let (snapshot, unread, was) = crate::calendar::store::standing();
                     let today = day_of(now);
                     if events.as_ref().is_none_or(|(of, _)| *of != (snapshot.generation, today)) {
                         let here = crate::calendar::zone::windows_zones::this_pc();
                         events = Some(((snapshot.generation, today), crate::calendar::store::comings(&snapshot, today, &*here)));
                     }
                     let mut known = events.as_ref().unwrap().1.clone();
-                    known.unread.extend(crate::calendar::store::awaited(&snapshot));
-                    known.was.extend(crate::calendar::store::as_before());
+                    known.unread.extend(unread);
+                    known.was.extend(was);
                     known
                 });
                 let looked = look(Todos::of(on, &standing, &items), comings.as_ref(), &mut kept, now, rules);
@@ -1165,6 +1170,28 @@ mod tests {
         let looked = look(Todos::Unread, Some(&events(vec![review.clone()])), &mut kept, time(14, 0), RULES);
         assert_eq!(looked.next, Some(time(14, 6)));
         assert_eq!(told(&look(Todos::Unread, Some(&events(vec![review])), &mut kept, time(14, 6), RULES).notices), vec![vec!["Review"]]);
+    }
+
+    /// To-dos and a calendar as they were read last, then not there at all: what came due meanwhile is told of once they are again,
+    /// for they were looked at no later than they were there.
+    #[test]
+    fn what_came_due_after_it_was_looked_at_as_it_was_is_told_of() {
+        let items = [item("Call", Some((0, Some((15, 0)))))];
+        let review = Coming { key: event_key("local", "a", time(15, 0)), ..coming("a", "Review", time(15, 0), 60, false) };
+        let mut kept = Kept::default();
+        look(Todos::Known(&items), Some(&events(vec![review.clone()])), &mut kept, time(14, 0), RULES);
+        let was = Events { was: vec!["local".into()], ..events(vec![review.clone()]) };
+        look(Todos::Was(&items), Some(&was), &mut kept, time(14, 10), RULES);
+        let away = Events { unread: vec!["local".into()], ..Events::default() };
+        for minute in [20, 59] {
+            assert!(look(Todos::Away, Some(&away), &mut kept, time(14, minute), RULES).notices.is_empty());
+        }
+        look(Todos::Away, Some(&away), &mut kept, time(15, 9), RULES);
+        let looked = look(Todos::Known(&items), Some(&events(vec![review.clone()])), &mut kept, time(15, 10), RULES);
+        let mut names = told(&looked.notices).concat();
+        names.sort_unstable();
+        assert_eq!(names, ["Call", "Review"]);
+        assert!(look(Todos::Known(&items), Some(&events(vec![review])), &mut kept, time(15, 11), RULES).notices.is_empty());
     }
 
     #[test]

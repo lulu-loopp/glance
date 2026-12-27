@@ -169,6 +169,10 @@ pub fn run() -> i32 {
     let folder = folder();
     let plan = account_file().and_then(|file| std::fs::read(file).ok()).and_then(|text| plan_in(&text));
     keep_told(&given, plan, &folder, crate::station::now_ms());
+    // (Run by the line it passed on to, which runs a Glance itself: passed on no more, or neither would end.)
+    if std::env::var_os(PASSED_ON).is_some() {
+        return 0;
+    }
     match (replaced_command(&folder), parent_program()) {
         (Some(command), Some(shell)) => pass_on(&shell, &command, &given),
         _ => 0,
@@ -217,6 +221,9 @@ fn command_of(value: &str) -> Option<String> {
     Some(value.get("command")?.as_str()?.to_string())
 }
 
+/// Told to the status line Glance passes on to, and what that runs.
+const PASSED_ON: &str = "GLANCE_STATUSLINE_PASSED_ON";
+
 /// `command` run by `shell`, the one that ran Glance (Claude Code runs a status line through Git Bash, or PowerShell
 /// where there is none), given `given`, its words going where Glance's would and ending with it (Claude Code ends a
 /// status line still at work as a newer is asked for). Its exit code (0 for a shell Claude Code does not run it by).
@@ -225,6 +232,7 @@ fn pass_on(shell: &Path, command: &str, given: &[u8]) -> i32 {
     use windows::Win32::System::Threading::CREATE_NO_WINDOW;
     let name = shell.file_stem().map(|stem| stem.to_string_lossy().to_lowercase()).unwrap_or_default();
     let mut run = Command::new(shell);
+    run.env(PASSED_ON, "1");
     match name.as_str() {
         "bash" | "sh" => run.arg("-c").arg(command),
         "powershell" | "pwsh" => run.args(["-NoProfile", "-Command"]).arg(command),
@@ -576,12 +584,29 @@ fn give_back(file: &Path, replaced: Option<&Replaced>) -> Result<bool, Unwritten
         Whose::Anothers => Ok(true),
         Whose::RunsGlance => Ok(false),
         Whose::Ours => {
-            let back = replaced.and_then(|replaced| replaced.value.as_deref());
-            let written = with_member(&text, KEY, back).ok_or("its settings could not be written")?;
+            let back = replaced.and_then(|replaced| Some(as_changed(replaced.value.as_deref()?, there, replaced.ours.as_deref())));
+            let written = with_member(&text, KEY, back.as_deref()).ok_or("its settings could not be written")?;
             write_settings(file, Some(&text), &written)?;
             Ok(true)
         }
     }
+}
+
+/// The setting `had`, as Glance's took its place, to be put back where that, written as `ours`, is `there` now: as it was, and
+/// where the user changed another part of it since (its padding, for one), so changed.
+fn as_changed(had: &str, there: &str, ours: Option<&str>) -> String {
+    let read = |text: &str| serde_json::from_str::<serde_json::Value>(text).ok();
+    let (Some(serde_json::Value::Object(mut now)), Some(serde_json::Value::Object(was)), Some(before)) = (read(there), ours.and_then(read), read(had)) else { return had.to_string() };
+    if now == was || !before.is_object() {
+        return had.to_string();
+    }
+    for part in ["type", "command"] {
+        match before.get(part) {
+            Some(value) => _ = now.insert(part.into(), value.clone()),
+            None => _ = now.remove(part),
+        }
+    }
+    serde_json::to_string_pretty(&now).unwrap_or_default().replace('\n', "\n  ")
 }
 
 /// Its status line's setting, written as the setting there was writes it (another's padding and how often it is run
@@ -868,6 +893,17 @@ mod tests {
             assert_eq!(pass_on(&bash, "grep -q '\"Opus\"' && exit 7 || exit 3", given), 7);
         }
         assert_eq!(pass_on(Path::new("node.exe"), "exit 7", given), 0);
+    }
+
+    /// What the user changed of the status line while it was Glance's stays so as theirs is put back.
+    #[test]
+    fn what_was_changed_beside_the_command_is_put_back_changed() {
+        let had = r#"{"type":"command","command":"mine","padding":1}"#;
+        let ours = ours_from(Some(had), "glance.exe --statusline");
+        assert_eq!(as_changed(had, &ours, Some(&ours)), had);
+        assert_eq!(as_changed(had, &ours, None), had);
+        let back: serde_json::Value = serde_json::from_str(&as_changed(had, &ours.replace("\"padding\": 1", "\"padding\": 3"), Some(&ours))).unwrap();
+        assert_eq!(back, serde_json::json!({ "type": "command", "command": "mine", "padding": 3 }));
     }
 
     /// The command that runs Glance as the status line, as each shell takes it.

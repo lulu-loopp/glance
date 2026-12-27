@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Devices::DeviceAndDriverInstallation::HCMNOTIFICATION;
 
-use crate::todo::{but_todo, Reading};
+use crate::todo::{but_todo, Reading, There};
 pub use store::{Colour, Folder, Note, Written};
 
 /// How often the folder is looked for while neither it nor any folder above it is there (its drive gone): nothing
@@ -264,13 +264,20 @@ fn follow() {
             watched = nearest.and_then(|path| Watch::start(path, &folder.path));
         }
         if recovered.as_ref() != Some(&folder.path) {
-            recovered = folder.put_back_cut_short().0.then(|| folder.path.clone());
+            // (Not where the folder is not there: its drive put in again, it is looked through then.)
+            recovered = (folder.path.is_dir() && folder.put_back_cut_short().0).then(|| folder.path.clone());
         }
         let last = SHOWN.lock().unwrap().clone().unwrap_or_default();
-        let (reading, whole) = Reading::of(&folder, &last);
+        let (mut reading, whole) = Reading::of(&folder, &last);
+        if reading.todo == There::Away {
+            recovered = None;
+        } else if recovered.is_none() && crate::todo::note_of(&reading.notes).is_none() {
+            // (Its note may be among what a save cut short left.)
+            reading.todo = There::Unread;
+        }
         // (One is held by another program, which tells of nothing as it lets go of it: looked at again in a moment.)
         // (Nor what a save cut short left be put back.)
-        if !whole || recovered.is_none() {
+        if !whole || (recovered.is_none() && reading.todo != There::Away) {
             std::thread::spawn(|| {
                 std::thread::sleep(Duration::from_secs(1));
                 read_again();
