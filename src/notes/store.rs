@@ -143,14 +143,18 @@ impl Folder {
     }
 
     /// The notes a save was cut short in (a power cut, between its two moves: see `put_over`) put back in their places as they
-    /// were before it: each is there under the name it was moved aside to, and its own has no file.
+    /// were before it: each is there under the name it was moved aside to, its own has no file, and what was being written in
+    /// its place is beside it still. (Without that the save was done, and only what it took the place of could not be taken
+    /// away then: a note deleted since stays so.)
     pub fn put_back_cut_short(&self) {
-        for entry in std::fs::read_dir(&self.path).into_iter().flatten().flatten() {
-            let aside = entry.file_name().to_string_lossy().into_owned();
+        let entries: Vec<std::fs::DirEntry> = std::fs::read_dir(&self.path).into_iter().flatten().flatten().collect();
+        let names: Vec<String> = entries.iter().map(|entry| entry.file_name().to_string_lossy().into_owned()).collect();
+        for (entry, aside) in entries.iter().zip(&names) {
             let Some((name, own)) = aside.strip_prefix('.').and_then(|aside| aside.strip_suffix(".glance-was")).and_then(|aside| aside.rsplit_once('.')) else { continue };
             // (A name cut to fit is not the note's: see `hidden`.)
             let whole = own.len() == 16 && own.bytes().all(|byte| byte.is_ascii_hexdigit()) && name.to_lowercase().ends_with(".md");
-            if whole && matches!(self.path.join(name).try_exists(), Ok(false)) {
+            let writing = |other: &String| other.strip_prefix(&format!(".{name}.")).is_some_and(|rest| rest.len() == 16 + ".glance-writing".len() && rest.ends_with(".glance-writing"));
+            if whole && names.iter().any(writing) && matches!(self.path.join(name).try_exists(), Ok(false)) {
                 let done = crate::os::move_new(&entry.path(), &self.path.join(name));
                 crate::journal::note(format!("notes: a save of {name} was cut short; it is as it was before it ({done:?})"));
             }
@@ -213,11 +217,11 @@ impl Folder {
                     // (Its file moved to where it is kept, and this not put in its place: put back where it was. Another put
                     // there meanwhile stays, and it goes to a conflict's copy unless it is the one read, which both follow.)
                     Err(error) => {
-                        if let Ok(kept) = std::fs::read(&displaced) {
-                            let back = crate::os::move_new(&displaced, &path).is_ok();
-                            if !back && was.same(&Stamp::of(&kept, 0)) {
+                        let back = crate::os::move_new(&displaced, &path);
+                        if back.is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound) {
+                            if std::fs::read(&displaced).is_ok_and(|kept| was.same(&Stamp::of(&kept, 0))) {
                                 std::fs::remove_file(&displaced)?;
-                            } else if !back {
+                            } else {
                                 self.put_new_named(&self.apart_name(name), &displaced)?;
                             }
                         }
@@ -672,6 +676,9 @@ mod tests {
         let folder = folder("cut-between");
         let Written::Done(_) = folder.write("待办.md", "- [ ] one", None).unwrap() else { panic!("written") };
         crate::os::move_new(&folder.path.join("待办.md"), &folder.hidden("待办.md", "was")).unwrap();
+        folder.beside("待办.md", "writing", b"- [ ] one, and more").unwrap();
+        // (One whose save was done, what it took the place of left, and which was deleted since.)
+        std::fs::write(folder.hidden("gone.md", "was"), "deleted").unwrap();
         folder.write("b.md", "b", None).unwrap();
         std::fs::write(folder.hidden("b.md", "was"), "before").unwrap();
         assert_eq!(folder.notes().len(), 1);
