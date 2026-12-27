@@ -26,6 +26,7 @@ use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -62,6 +63,8 @@ const QUIET: Duration = Duration::from_secs(30);
 const LINGER: Duration = Duration::from_secs(2);
 /// Glance is told of a receiving's progress at most this often.
 const PROGRESS_EVERY: Duration = Duration::from_millis(100);
+/// How much of a file is written before it is given to its disk, while more of it comes (see `Giving`).
+const GIVEN_EVERY: u64 = 16 << 20;
 /// How many devices heard are known at once, and how many of them at one address. (Those paired or added are known
 /// however many there are.)
 const KNOWN: usize = 512;
@@ -1660,6 +1663,37 @@ struct Writing {
     out: std::fs::File,
     done: u64,
     hash: Sha256,
+    /// Given to its disk as it comes, once it is long enough to be, and how much of it was asked to be.
+    giving: Option<Giving>,
+    asked: u64,
+}
+
+/// A file given to its disk while it is written, on a thread of its own: what is left to give once it came whole is little,
+/// however long the file and slow the disk. (Its sender waits for the answer a while only, Glance ten seconds: a file of some GB held in memory till then took longer, and was told as failed though it came.)
+struct Giving {
+    ask: SyncSender<()>,
+    gives: std::thread::JoinHandle<std::io::Result<()>>,
+}
+
+impl Giving {
+    fn of(file: &std::fs::File) -> std::io::Result<Giving> {
+        let file = file.try_clone()?;
+        let (ask, asked) = sync_channel::<()>(0);
+        let gives = std::thread::Builder::new().name("glance: gives what comes to the disk".into()).spawn(move || asked.iter().try_for_each(|()| file.sync_data()))?;
+        Ok(Giving { ask, gives })
+    }
+
+    /// What is written by now to be given: waits for what was asked before (no more is written than the disk takes). False
+    /// where the disk did not take it.
+    fn ask(&self) -> bool {
+        self.ask.send(()).is_ok()
+    }
+
+    /// Over, what was asked given, or why it was not.
+    fn over(self) -> std::io::Result<()> {
+        drop(self.ask);
+        self.gives.join().expect("giving to the disk does not panic")
+    }
 }
 
 impl Writing {
@@ -1675,7 +1709,7 @@ impl Writing {
             let _ = std::fs::remove_file(&part);
             return Err((500, "the file cannot be marked"));
         }
-        Ok(Writing { part, stem, out, done: 0, hash: Sha256::new() })
+        Ok(Writing { part, stem, out, done: 0, hash: Sha256::new(), giving: None, asked: 0 })
     }
 
     /// `bytes` written after what came, of a file said to be `size` long.
@@ -1686,13 +1720,24 @@ impl Writing {
         self.hash.update(bytes);
         self.out.write_all(bytes).map_err(|_| (500, "the file cannot be written"))?;
         self.done += bytes.len() as u64;
+        if self.done - self.asked >= GIVEN_EVERY {
+            self.asked = self.done;
+            let giving = match &mut self.giving {
+                Some(giving) => giving,
+                none => none.insert(Giving::of(&self.out).map_err(|_| (500, "the file cannot be written"))?),
+            };
+            if !giving.ask() {
+                return Err((500, "the file cannot be written"));
+            }
+        }
         Ok(())
     }
 
     /// Kept, where all `size` bytes came (and, where its hash was said, as `sha256` says), as `<random>.<extension>`:
     /// that name. Else gone. (Kept, it is on the disk: whoever sent it may delete its own as soon as it is told so.)
     fn whole(self, size: u64, sha256: Option<&str>, extension: &str, inbox: &Path) -> Result<String, Refused> {
-        let Writing { part, stem, out, done, hash } = self;
+        let Writing { part, stem, out, done, hash, giving, .. } = self;
+        let given = giving.map_or(Ok(()), Giving::over);
         let gone = || {
             let _ = std::fs::remove_file(&part);
         };
@@ -1709,7 +1754,7 @@ impl Writing {
         }
         let name = if extension.is_empty() { stem } else { format!("{stem}.{extension}") };
         let named = inbox.join(&name);
-        let written = out.sync_all();
+        let written = given.and_then(|()| out.sync_all());
         drop(out);
         if written.and_then(|()| std::fs::rename(&part, &named)).is_err() {
             gone();
@@ -1720,6 +1765,8 @@ impl Writing {
 
     /// Given up: what was written goes.
     fn gone(self) {
+        // (No hand on it left as it goes.)
+        let _ = self.giving.map(Giving::over);
         drop(self.out);
         let _ = std::fs::remove_file(&self.part);
     }

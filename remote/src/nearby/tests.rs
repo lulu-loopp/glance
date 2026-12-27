@@ -1118,6 +1118,29 @@ fn a_broken_record_and_a_receipt_written_already_lose_no_file() {
     assert_eq!((now.files.len(), &now.files[1].file, so_far.exists()), (2, &whole.files[1].file, false));
 }
 
+/// A long file is given to its disk as it comes, the end alone left for when it is whole: it comes as it was sent, and given
+/// up it leaves nothing.
+#[test]
+fn a_long_file_is_given_to_the_disk_as_it_comes() {
+    let inbox = crate::test_path("nearby-long");
+    let _ = std::fs::remove_dir_all(&inbox);
+    let piece: Vec<u8> = (0..1u32 << 20).map(|at| (at % 251) as u8).collect();
+    let size = 2 * GIVEN_EVERY + 5 * piece.len() as u64;
+    let written = |size: u64| {
+        let mut writing = Writing::begin(&inbox).unwrap();
+        while writing.done < size {
+            writing.add(&piece, size).unwrap();
+            assert!(writing.done - writing.asked < GIVEN_EVERY, "asked to be given as it comes");
+        }
+        writing
+    };
+    let name = written(size).whole(size, None, "bin", &inbox).unwrap();
+    let came = std::fs::read(inbox.join(&name)).unwrap();
+    assert!(came.len() as u64 == size && came.chunks(piece.len()).all(|came| came == piece));
+    written(size).gone();
+    assert_eq!(std::fs::read_dir(&inbox).unwrap().count(), 1, "the one that came alone");
+}
+
 /// A file its sender named as one half fetched (`film.part`) is a file as any other: come whole, it is there after the
 /// helper starts again, and what a helper that ended was writing is not.
 #[test]

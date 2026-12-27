@@ -1445,6 +1445,13 @@ fn main() -> std::io::Result<()> {
         _ => {}
     }
     journal::note_crashes();
+    // (Held by another program as Glance starts, what is kept is waited for a while: begun without it, nobody would be paired
+    // and nothing be on till the next start.)
+    let waits_till = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !Config::readable() && std::time::Instant::now() < waits_till {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let config = Config::load();
     journal::note(format!("started: version {}, port {}, the screens put out the {:?} way, phones control this PC: {}, nearby transfer: {}", env!("CARGO_PKG_VERSION"), config.port, config.way(), config.remote, config.nearby.on));
     for monitor in display::monitors() {
         journal::note(format!("monitor: {} {}x{} at {},{}; says it is on: {:?}; brightness: {:?}", monitor.name, monitor.place.2, monitor.place.3, monitor.place.0, monitor.place.1, monitor.on, monitor.brightness));

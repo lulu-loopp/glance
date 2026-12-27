@@ -162,6 +162,9 @@ impl Default for Config {
     }
 }
 
+/// The configuration as it was last read or kept here (see `Config::load`).
+static LAST: std::sync::Mutex<Option<Config>> = std::sync::Mutex::new(None);
+
 impl Config {
     /// The way the screens are put out: as chosen; not chosen, with their
     /// signal kept on a PC that stands by with its screens (there, Windows
@@ -294,7 +297,6 @@ impl Config {
     /// Where it cannot be read now (another program holds it), it is as it was last read: taken for none, every PC and
     /// phone paired would be told that it is not.
     pub fn load() -> Config {
-        static LAST: std::sync::Mutex<Option<Config>> = std::sync::Mutex::new(None);
         let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if let Ok(config) = Config::read() {
             *last = Some(config);
@@ -315,6 +317,7 @@ impl Config {
         let mut config = Config::read()?;
         with(&mut config);
         config.save()?;
+        *LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(config.clone());
         Ok(config)
     }
 
